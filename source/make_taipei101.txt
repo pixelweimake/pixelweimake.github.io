@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+# (c) 2026 pixel.weimake. You may download, run and study this program.
+# No commercial use. Do not republish it or its output as your own.
+# The shared engine, kit.py, is in this site's source/kit.txt
+"""taipei101.py: the tower goes up tier by tier over a waiting crowd, then the fireworks leave its body.
+Usage is the shared engine's: still OUT.png T | preview OUT | video OUT.mp4
+Design options come from the environment: TOWER=teal|gold, PHONES=0|1."""
+import os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "_kit"))
+import kit
+from kit import *
+
+DUR = 22.5
+HOOK, WIPE = kit.HOOK, kit.WIPE = 2., .5         # the finished show plays for two seconds, then turns straight into the growing city
+TOWER, PHONES = os.environ.get("TOWER", "teal"), os.environ.get("PHONES", "1") == "1"
+MAIN, LEDGE = {"teal": (V(.05, .80, .74), V(.62, 1., .92)), "gold": (V(1., .50, .10), V(1., .90, .58))}[TOWER]
+PINK, GOLD, WARM = V(1., .28, .52), V(1., .74, .24), V(1., .70, .32)
+BLUE, VIOLET, LIME, RED, WHITE = V(.34, .63, 1.), V(.70, .36, 1.), V(.48, 1., .30), V(1., .30, .16), V(1., .93, .80)
+SILVER = V(.80, .90, 1.)
+
+# ---------------------------------------------------------------- street-level camera, metres; the horizon is level so towers stay upright
+CX, HY, DIST, F, EYE = 556, 1206, 600., 1286., 9.
+RAY = np.stack([(PX - CX) / F, (HY - PY) / F, -np.ones_like(PX)], -1).astype(np.float32)
+STEP, BASE, YAW = 33.6, 100., .60             # height of one tier, height where the eight tiers begin, turn of the tower
+TIERS = [BASE + STEP * k for k in range(9)]
+ROOF, NECK, TIP = TIERS[8], 436., 508.
+sx = lambda x, z=0: CX + F * x / (DIST - z)
+sy = lambda y, z=0: HY - F * (y - EYE) / (DIST - z)
+
+# timetable: when each step of the tower starts, and the moments after it
+RISE, PER = 2.9, .50                          # podium, eight tiers, neck, mast = 11 steps
+BEACON, RUN, FIRE, FINALE = 8.7, 9.4, 11.7, 19.1
+
+
+def half(y):
+    """Half width of the tower at height y: tapering podium, eight tiers that flare outwards, narrow neck, mast."""
+    k = np.clip((y - BASE) / STEP, 0, 7.999)
+    w = np.where(y < BASE, 38 - 13 * np.clip(y / BASE, 0, 1), 22.5 + 8. * (k % 1))
+    w = np.where(y > ROOF, 18 - 1.5 * smooth(ROOF, ROOF + 26, y), w)
+    w = np.where(y > ROOF + 27, 11.5, w); w = np.where(y > NECK - 14, 7., w)
+    return np.where(y > NECK, 2.9 - 1.5 * (y - NECK) / (TIP - NECK), w)
+
+
+def tower(q):
+    """Square plan with stepped-in corners, q already turned into the tower's own axes."""
+    x, y, z = np.abs(q[..., 0]), q[..., 1], np.abs(q[..., 2]); w = half(y); a, b = np.maximum(x, z), np.minimum(x, z)
+    d = np.maximum(a - w, b - w * .84)
+    d = np.minimum(d, a - w * .92)
+    return np.maximum(d, y - TIP), np.ones(y.shape, int)
+
+
+# ---------------------------------------------------------------- everything that stands still
+S = {}
+def city():
+    """Blocks along the avenue and a far skyline: exact ray against box, so windows sit on the real faces."""
+    g = np.random.default_rng(21); boxes = []
+    for side in (-1, 1):
+        z = 150.
+        while z < 560:                                        # z here is distance from the camera
+            dep = g.uniform(38, 62); wid = g.uniform(26, 44); x0 = 31 + g.uniform(0, 6)
+            boxes.append((side * (x0 + wid / 2), wid / 2, g.uniform(13, 30) + z * .045, z + dep / 2, dep / 2))
+            if z > 230: boxes.append((side * (x0 + wid + 32), 24, g.uniform(34, 62), z + dep / 2, dep / 2))
+            if z > 330: boxes.append((side * (x0 + wid + 90), 28, g.uniform(40, 80), z + dep / 2, dep / 2))
+            z += dep + g.uniform(9, 16)
+    for x in np.arange(-420, 421, 47):
+        if abs(x) > 60: boxes.append((x + g.uniform(-10, 10), g.uniform(14, 24), g.uniform(60, 128), g.uniform(780, 960), 16))
+    best, face, uu, vv, bid = np.full((GH, GW), 1e9, np.float32), np.zeros((GH, GW), int), np.zeros((GH, GW), np.float32), np.zeros((GH, GW), np.float32), np.zeros((GH, GW), int)
+    rx, ry = RAY[..., 0], RAY[..., 1]; srx = np.where(np.abs(rx) < 1e-6, 1e-6, rx)
+    for n, (x, w, h, z, dz) in enumerate(boxes):
+        a, b = (x - w) / srx, (x + w) / srx; xn, xf = np.minimum(a, b), np.maximum(a, b); s = np.maximum(xn, z - dz)
+        hit = (s < np.minimum(xf, z + dz)) & (EYE + ry * s < h) & (s < best)
+        best = np.where(hit, s, best); bid = np.where(hit, n, bid); f = np.where(xn > z - dz, 2, 1); face = np.where(hit, f, face)
+        uu = np.where(hit, np.where(f == 1, rx * s - x + w, s - z + dz), uu); vv = np.where(hit, h - EYE - ry * s, vv)
+    return best, face, uu, vv, bid, np.array([b[3] for b in boxes])
+
+
+def crowd():
+    """People seen from behind, heads tipped back to look up. Returns base colour, rim-light weight, coverage and phone screens."""
+    g = np.random.default_rng(12); col, rim, cov, phone = np.zeros((GH, GW, 3), np.float32), np.zeros((GH, GW), np.float32), np.zeros((GH, GW), np.float32), np.zeros((GH, GW), np.float32)
+    coats = [V(.045, .06, .13), V(.13, .04, .06), V(.035, .08, .10), V(.10, .07, .045), V(.06, .045, .11), V(.075, .085, .11)]
+    for row, (y, r, gap) in enumerate([(1268, 9, 34), (1304, 17, 74), (1366, 34, 158)]):
+        for x in np.arange(-gap * .3 + (row % 2) * gap * .5, W + gap, gap):
+            if g.random() < (.12 if row < 2 else .0): continue
+            cx, cy, rr = x + g.uniform(-.2, .2) * gap, y + g.uniform(-.5, .5) * r, r * g.uniform(.9, 1.1)
+            hair, coat = V(.05, .045, .06) * g.uniform(.8, 1.8), coats[g.integers(6)]; beanie = g.random() < .35; hat = coats[g.integers(6)] * 1.7
+            hy = cy + rr * 2.75; X, Y = PX - cx, PY - cy                                         # shoulders, then neck, then head on top
+            parts = [((np.abs(X) / (rr * 2.05))**2.6 + (np.clip(hy - PY, 0, None) / (rr * 1.65))**2.2, coat, rr * 2.05, hy, 1.65),
+                     ((X / (rr * .95))**2 + ((Y - rr * .98) / (rr * .42))**2, coat * 1.5, rr * .95, cy + rr, .42),
+                     ((X / (rr * .90))**2 + (Y / (rr * 1.02))**2, hair, rr * .9, cy, 1.02)]
+            lift = PHONES and row >= 1 and g.random() < .42; sd = g.choice([-1, 1])
+            if lift:
+                hx, py = cx + sd * rr * 1.25, cy - rr * 1.55
+                arm = np.abs(X - sd * rr * (1.75 - .5 * np.clip((hy - PY) / (hy - py), 0, 1))) / (rr * .36); parts.insert(0, (np.where((PY > py) & (PY < hy), arm**2, 9), coat, rr, hy, 3.))
+            for e, c, rad, my, _ in parts:
+                head = c is hair
+                on = e < 1; nz = np.sqrt(np.clip(1 - e, 0, 1)); up = np.clip((my - PY) / rad + .15, 0, 1)
+                c = c * [1.2, .8, .7][row] + V(.17, .105, .085) * [1.25, .55, 0][row] if c is not hair else c; hazy = V(.17, .105, .085) * [.75, .22, 0][row]
+                c = np.where((beanie & head) & (Y < rr * .25), 1, 0)[..., None] * hat + np.where((beanie & head) & (Y < rr * .25), 0, 1)[..., None] * c + (hazy if head else 0)
+                col = np.where(on[..., None], c * (.55 + .45 * nz)[..., None], col); rim = np.where(on, np.where(nz < .62, .35 + .65 * (1 - nz / .62), 0) * up**.6, rim); cov = np.where(on, 1, cov); phone = np.where(on, 0, phone)
+            if lift:
+                on = (np.abs(PX - hx) < max(rr * .62, 4)) & (np.abs(PY - py) < max(rr * .45, 5)); phone = np.where(on, 1, phone); cov = np.where(on, 1, cov); rim = np.where(on, 0, rim)
+    return col, rim, cov, phone
+
+
+def prepare():
+    """March the tower once, place the city, keep each light on its own so frames only mix them."""
+    # tower
+    c, s = np.cos(YAW), np.sin(YAW); R = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], np.float32)
+    box_ = np.flatnonzero((np.abs(PX - CX) < 150) & (PY < sy(-2)) & (PY > sy(TIP) - 12)); d = RAY.reshape(-1, 3)[box_]
+    o = V(0, EYE, DIST) + d * (DIST - 60); t, mat = march(tower, o @ R.T, d @ R.T, far=130, steps=110, eps=.25, step=.55)
+    k = mat > 0; at = box_[k]; q = (o @ R.T + (d @ R.T) * t[:, None])[k]; N = normals(tower, q, .4)
+    y = q[:, 1]; right = np.abs(N[:, 0]) > np.abs(N[:, 2]); u = np.where(right, q[:, 2], q[:, 0]); w = half(y)
+    tier = np.clip(np.floor((y - BASE) / STEP), -1, 8).astype(int); v = np.where(y < BASE, y / BASE, np.where(y < ROOF, (y - BASE) / STEP % 1, np.clip((y - ROOF) / (NECK - ROOF), 0, 1)))
+    turn = np.where(right, 1., .46) * (1 - .35 * (np.abs(u) > w * .84))                                    # one face lit, one in shade, corners set back
+    row = np.floor((PY.reshape(-1)[at]) / CH).astype(int); floor_ = np.where(row % 2, 1., .66); mull = np.where((np.abs(u) / (w / 3.5) % 1) < .22, .62, 1.)
+    glass = MAIN * ((.16 + 1.1 * (1 - v)**1.3) * turn * floor_ * mull)[:, None]
+    lip = (tier >= 0) & (tier < 8) & (v > .86); glass[lip] = LEDGE * (turn[lip] * .95)[:, None]
+    seal = (tier >= 0) & (tier < 8) & (np.abs(u) < 3.6) & (v > .66) & (v < .87); glass[seal] = (GOLD if TOWER == "teal" else V(1, .97, .85)) * (turn[seal] * .95)[:, None]
+    coin = (y > 82) & (y < 97) & (np.hypot(u, y - 89.5) < 7.5); glass[coin] = GOLD * turn[coin][:, None]
+    win = (HC.reshape(-1)[(row * COLS + (PX.reshape(-1)[at] // CW)).astype(int)] > .955) & ~lip & ~seal & (y < NECK); glass[win] = WARM * (.7 * turn[win])[:, None]
+    neck = y > ROOF; glass[neck] = (LEDGE * .35 + MAIN * .65) * (turn * floor_ * (.95 - .35 * v))[neck][:, None]
+    mast = y > NECK; glass[mast] = V(.36, .42, .50) * turn[mast][:, None]
+    full = lambda val, shape=(): (lambda a: (a.__setitem__(at, val), a.reshape(GH, GW, *shape))[1])(np.zeros((GW * GH, *shape), np.float32))
+    step = np.where(y < BASE, y / BASE, np.where(y < ROOF, 1 + (y - BASE) / STEP, np.where(y < NECK, 9 + (y - ROOF) / (NECK - ROOF), 10 + (y - NECK) / (TIP - NECK))))
+    S.update(tower=full(glass, (3,)), tcov=full(1.), tstep=full(step), ty=full(y), turn=full(turn), lip=full(lip * 1.))
+    # city, ground, hills
+    dist, face, uu, vv, bid, bz = city(); z = bz[bid]; pu, pv = np.maximum(2.6, 12 * z / F) * np.where(face == 2, 2.6, 1), np.maximum(3.1, 18 * z / F)
+    iu, iv = np.floor(uu / pu).astype(int), np.floor(vv / pv).astype(int); H = lambda k: HASH[(iv * 31 + bid * 17 + k) & 255, (iu * 13 + bid * 7 + k * 5) & 255]
+    fade = np.exp(-z / 620); shade = np.random.default_rng(5).uniform(.45, 1.35, len(bz))[bid]; crown = (vv < 9.5 * z / F) * (face > 0)
+    wall = (V(.040, .058, .125) * (np.where(face == 2, 1.7, .7) * shade * (.6 + .4 * np.exp(-vv / 14)) + crown * 1.6)[..., None] + V(.03, .055, .11) * (1 - fade)[..., None])
+    lit = (H(0) > .56) & (uu / pu % 1 > .28) & (vv / pv % 1 > .38) & (vv > 2.5) & (iv >= 0); far = z > 700; lit &= ~far | (H(3) > .55)
+    tint = np.where((H(1) > .82)[..., None], V(.55, .85, 1.), WARM); street = face > 0
+    glow = np.exp(-np.clip(EYE + RAY[..., 1] * dist, 0, 99) / 7) * street * ~far                                       # shop light at the foot of the blocks
+    base = np.where(street[..., None], wall + WARM * (.42 * glow)[..., None], 0); S["win"] = (tint * (lit * (.35 + .65 * H(2)) * np.where(far, .42, .95))[..., None]).astype(np.float32); S["wph"] = H(4) * 6.28
+    gz = np.where(PY > HY + 1, EYE * F / np.maximum(PY - HY, 1), 1e9); ground = (gz < dist) & (gz < 1500); gx = (PX - CX) * gz / F
+    lane = np.exp(-np.abs(np.abs(gx) - 27) / 9); base = np.where(ground[..., None], V(.07, .085, .15) + WARM * (.13 + .34 * lane * (.7 + .3 * noise(gx * .4, gz * .12)))[..., None], base)
+    S["win"] *= ~ground[..., None]
+    S["roofs"] = (street * (np.exp(-vv / 3) * .8 + .05) * np.where(far, .4, 1.) + ground * .5).astype(np.float32); S["near"] = ((street & ~far) | ground).astype(np.float32); S["base"] = base.astype(np.float32)
+    S["ontower"] = (dist < DIST - 30) & street
+    ridge = HY - 70 - 95 * fbm(PX / 210 + 3, PX * 0 + 1.5) - 40 * smooth(300, 0, PX) - 60 * smooth(760, 1080, PX); S["hill"] = smooth(ridge - 4, ridge + 4, PY)[..., None]
+    S["far"] = (street & far).astype(np.float32); v = (PY / HY).clip(0, 1)[..., None]
+    S["sky"] = (V(.008, .014, .050) * (1 - v) + V(.045, .070, .165) * v**1.6 + V(.10, .055, .05) * v**7).astype(np.float32)
+    S["hcol"] = (V(.022, .045, .095) * (1.15 - .5 * smooth(0, 120, PY - ridge))[..., None]).astype(np.float32)
+    S["ccol"], S["crim"], S["ccov"], S["phone"] = crowd()
+STARS = scatter(240, 5, 122)
+
+
+# ---------------------------------------------------------------- fireworks: every shell has its own shape, every wave leaves the tower its own way
+SHELLS = [  # kind, x, y, start, radius, head colour, tail colour, hang time
+    ("shift", 240, 440, 12.85, 200, PINK, BLUE, 2.4), ("saturn", 850, 330, 13.60, 175, BLUE, WHITE, 2.4), ("palm", 196, 700, 14.40, 185, GOLD, RED, 2.4), ("heart", 880, 640, 15.10, 150, PINK, PINK, 2.4),
+    ("cross", 262, 300, 15.80, 165, LIME, WHITE, 2.4), ("strobe", 846, 380, 16.50, 190, SILVER, VIOLET, 2.5), ("rings", 200, 610, 17.20, 165, VIOLET, GOLD, 2.3), ("palm", 860, 270, 17.80, 200, RED, GOLD, 2.2),
+    ("willow", 176, 250, FINALE, 330, GOLD, RED, 6.6), ("shift", 866, 262, FINALE + .25, 215, BLUE, PINK, 2.5), ("saturn", 180, 712, FINALE + .7, 140, LIME, WHITE, 2.0), ("cross", 916, 650, FINALE + 1., 135, VIOLET, GOLD, 2.1),
+    ("strobe", 850, 270, FINALE + 2.1, 215, BLUE, PINK, 2.6), ("heart", 176, 700, FINALE + 2.35, 135, PINK, PINK, 3.), ("rings", 906, 652, FINALE + 2.6, 145, LIME, VIOLET, 2.6),
+    ("shift", 862, 268, FINALE + 3.95, 215, GOLD, VIOLET, 2.6), ("saturn", 906, 690, FINALE + 4.6, 130, PINK, WHITE, 2.4)]
+FAR = [(92, 850, 13.4, 62, GOLD), (1002, 872, 14.2, 56, PINK), (330, 880, 15.3, 50, BLUE), (752, 846, 16.1, 60, GOLD), (70, 830, 17.0, 60, SILVER), (980, 850, 17.7, 64, VIOLET),   # another show beyond the hills
+       (346, 860, 19.4, 56, PINK), (1016, 842, 20.0, 66, GOLD), (74, 868, 20.7, 60, BLUE), (748, 872, 21.3, 54, LIME), (330, 838, 21.8, 62, GOLD), (1010, 850, 22.7, 60, BLUE), (76, 860, 23.2, 62, PINK)]
+WAVELIGHT = [GOLD, BLUE, VIOLET, LIME, GOLD, PINK, VIOLET, GOLD, VIOLET, BLUE]                                 # what each wave does to the smoke around the tower
+
+
+def splat(buf, ang, x, y, c, a):
+    """Drop points on the glyph grid, brightest one wins, and remember which way its ray runs."""
+    i, j = np.floor(y / CH).astype(int), np.floor(x / CW).astype(int); ok = (i >= 0) & (i < ROWS) & (j >= 0) & (j < COLS) & (a > .03)
+    i, j, c, a = i[ok], j[ok], c[ok], a[ok]; o = np.argsort(a); i, j = i[o], j[o]; val = c[o] * a[o, None]
+    keep = val.max(-1) > buf[i, j].max(-1); buf[i[keep], j[keep]] = val[keep]; ang[i[keep], j[keep]] = ok.nonzero()[0][o][keep]
+
+
+def fireworks(clk):
+    """All sparks at this moment: glyph-grid colours, the direction each ray runs, light on the scene, and the burst flashes."""
+    layers = {k: ([], [], [], [], []) for k in ("far", "mid", "near")}; X, Y, C, A, D = layers["mid"]; light, glow, lamps = np.zeros(3, np.float32), [], []
+
+    def rays(px, py, vx, vy, age, life, head, tail, fall=14, length=.2, keep=.8, n=60, bright=1., glitter=0., layer="mid"):
+        """Sparks thrown from (px, py) towards (vx, vy) px: fast start, drag, gravity. length and keep: where the trail begins at first and at the end."""
+        vx, vy = np.atleast_1d(vx).astype(float), np.atleast_1d(vy).astype(float); s = np.linspace(0, 1, n)[None]
+        q = length + (keep - length) * smooth(.1, 1., age / life); k = q + (1 - q) * s; r = (1 - np.exp(-3.2 * age)) * k; drop = fall * (age * k)**2
+        x, y = np.reshape(px, (-1, 1)) + vx[:, None] * r, np.reshape(py, (-1, 1)) + vy[:, None] * r + drop; br = np.broadcast_to((.48 + .62 * s**1.2) * (1 - smooth(.62, 1, age / life)) * bright, x.shape)
+        if glitter: br = br * (1 - glitter * (HASH[(np.arange(len(vx))[:, None] * 7 + int(clk * 14) * 31) & 255, (np.arange(n)[None] * 3) & 255] > .5))
+        hot = np.clip(s**7, 0, 1)[..., None] * .5; c = tail * (1 - s[..., None]) + head * s[..., None]; c = np.broadcast_to(c * (1 - hot) + V(1, .97, .9) * hot, x.shape + (3,))
+        a = np.arctan2(np.gradient(y, axis=1), np.gradient(x, axis=1) + 1e-6)
+        for o in ((0, 0), (CW, 0)) if layer == "near" else ((0, 0),):                            # near sparks are two glyphs wide
+            for store, v in zip(layers[layer], ((x + o[0]).ravel(), (y + o[1]).ravel(), c.reshape(-1, 3), br.ravel(), a.ravel())): store.append(v)
+        return x[:, -1], y[:, -1]
+
+    for n, (kind, x, y, t0, R, head, tail, life) in enumerate(SHELLS):
+        age = clk - t0; g = np.random.default_rng(100 + n); circle = lambda k, o=0.: (np.arange(k) + o) / k * 2 * np.pi
+        if -.55 < age < 0:                                                                       # the shell climbs to its spot first
+            u = (age + .55) / .55; h = 1 - (1 - np.linspace(max(u - .22, 0), u, 24))**2; X.append(x + (CX - x) * .10 * (1 - h)); Y.append(y + 330 * (1 - h)); A.append(np.linspace(.15, .75, 24)); C.append(np.tile(WARM, (24, 1))); D.append(np.full(24, np.pi / 2))
+        if not 0 < age < life: continue
+        th = circle(28) + g.uniform(-.04, .04, 28); u = age / life
+        if kind == "shift":                                                                      # full ball whose colour runs outwards and changes in mid-air
+            m = smooth(.18, .55, u); h1, t1 = head * (1 - m) + tail * m, tail * (1 - m) + WHITE * m; r = R * np.where(np.arange(28) % 2, 1., .78)
+            rays(x, y, np.cos(th) * r, np.sin(th) * r, age, life, h1, t1, keep=.72)
+        elif kind == "saturn":                                                                   # small ball inside a tilted ring
+            th = circle(16); rays(x, y, np.cos(th) * R * .52, np.sin(th) * R * .52, age, life, tail, head, 9, keep=.6)
+            th = circle(52); a, b = np.cos(th) * R * 1.22, np.sin(th) * R * .36; c, d = np.cos(-.38), np.sin(-.38); rays(x, y, a * c - b * d, a * d + b * c, age, life, head, head, 9, .90, .95, 8)
+        elif kind == "palm":                                                                     # a few heavy fronds that bend over
+            th = np.radians(np.array([-168, -142, -117, -90, -63, -38, -12, 28, 152])); r = R * np.array([.95, 1., .95, 1.05, .95, 1., .95, .7, .7])
+            for o in (-.035, 0, .035): rays(x, y, np.cos(th + o) * r, np.sin(th + o) * r, age, life, head, tail, 34, .06, .55, 70)
+        elif kind == "heart":
+            th = circle(46); a, b = 16 * np.sin(th)**3, -(13 * np.cos(th) - 5 * np.cos(2 * th) - 2 * np.cos(3 * th) - np.cos(4 * th)); c = R / 15.
+            rays(x, y, a * c, b * c, age, life, head, head, 7, .88, .94, 8); rays(x, y, a * c * .55, b * c * .55, age, life, WHITE, head, 7, .92, .95, 5, .75, .8)
+        elif kind == "cross":                                                                    # every spark splits into a small cross
+            th = circle(9, .5); far = np.minimum(age, .62); hx, hy = rays(x, y, np.cos(th) * R, np.sin(th) * R, far, life, head, tail, 10, .15, .8, 50, float(1 - smooth(.62, 1.1, age)))
+            if age > .62:
+                for o in np.radians([45, 135, 225, 315]): rays(hx, hy, np.full(9, np.cos(o) * R * .52), np.full(9, np.sin(o) * R * .52), age - .62, life - .62, tail, head, 12, .10, .6, 26)
+        elif kind == "strobe":                                                                   # thin rays, then a cloud of blinking stars
+            th = circle(20); rays(x, y, np.cos(th) * R * .9, np.sin(th) * R * .9, age, life * .55, tail, tail, 9, .3, .9, 50)
+            a, r = g.uniform(0, 2 * np.pi, 210), R * np.sqrt(g.uniform(.03, 1.1, 210)); rays(x, y, np.cos(a) * r, np.sin(a) * r, age, life, head, head, 9, .97, .98, 2, 1.25 * float(smooth(.15, .4, age)), 1.)
+        elif kind == "rings":                                                                    # two rings that open one after the other
+            th = circle(44); rays(x, y, np.cos(th) * R, np.sin(th) * R, age, life, head, head, 9, .90, .95, 8)
+            if age > .25: th = circle(26); rays(x, y, np.cos(th) * R * .55, np.sin(th) * R * .55, age - .25, life - .25, tail, tail, 9, .86, .93, 8)
+        elif kind == "willow":                                                                   # long glittering strands that hang and sink
+            th = circle(30); r = R * g.uniform(.72, 1.05, 30); rays(x, y, np.cos(th) * r, np.sin(th) * r * .85, age, life, head, tail * .5 + head * .5, 13, .04, .42, 110, 1., .45, "near")
+        light += head * np.exp(-age * 1.3) * .5; glow.append((x, y, R * .42, (head * .6 + .4) * np.exp(-age * 8) * .8)); lamps.append((x, y + 20 * age, R * 1.25, R * 1.25, head * .62 * smooth(0, .3, age) * np.exp(-age * .75)))
+
+    for n, (x, y, t0, R, c) in enumerate(FAR):
+        age = clk - t0
+        if 0 < age < 1.7: th = np.arange(14) / 14 * 2 * np.pi; rays(x, y, np.cos(th) * R, np.sin(th) * R, age, 1.7, c, c, 9, .15, .7, 16, .62, 0., "far"); lamps.append((x, y, 120, 90, c * .30 * np.exp(-age * 1.5)))
+    e = np.random.default_rng(77); n = 190; born, side = e.uniform(FIRE + .5, DUR + 2.2, n), e.choice([-1, 1], n); ex, ey, sway = CX + side * e.uniform(20, 330, n), e.uniform(260, 860, n), e.uniform(0, 6.28, n)
+    for i in np.flatnonzero((clk > born) & (clk < born + 1.9)):                                  # embers drifting down between us and the tower
+        age = clk - born[i]; c = WAVELIGHT[min(8, max(0, int((born[i] - FIRE) / 1.23)))] * .6 + .4
+        rays(ex[i] + 26 * age + 7 * np.sin(4 * age + sway[i]), ey[i] + 62 * age + 26 * age**2, 0., -14., 3., 1e9, c, c, 0, .0, .0, 3, float(smooth(0, .2, age) * smooth(1.9, 1.1, age)) * (.55 + .45 * np.sin(17 * age + sway[i])), 0., "near")
+
+    fan = lambda side, el, reach: (side * np.cos(el) * reach, -np.sin(el) * reach)
+    for w in range(10):
+        t0 = FIRE + w * 1.23 if w < 6 else FINALE + (w - 6) * 1.35
+        if not -.1 < clk - t0 < 3.4: continue
+        lamps.append((CX + 30, 600, 250, 400, WAVELIGHT[w] * .62 * smooth(0, .35, clk - t0) * np.exp(-max(clk - t0, 0) * .75)))
+        for i in range(8):                                                                       # i counts the tiers from the bottom
+            y, g = sy(TIERS[i + 1] - 3), np.random.default_rng(i * 40 + w)
+            for side in (-1, 1):
+                x = CX + side * 60; odd = (i + (side > 0)) % 2
+                if w == 0:                                                                       # wings: the first burst runs up the tower
+                    age = clk - t0 - i * .07; el = np.radians(np.linspace(4, 52, 5) + g.uniform(-3, 3, 5)); job = (*fan(side, el, (215 + 9 * i) * g.uniform(.88, 1.08, 5)), 2.1, GOLD, PINK, 30, .10, .8, 44, 1., 0.)
+                elif w == 1:                                                                     # chase: single beams jump from side to side, going down
+                    age = clk - t0 - (7 - i) * .09 - odd * .16; el = np.radians([24., 28., 32.]); job = (*fan(side, el, 250.), 1.6, WHITE, BLUE, 20, .05, .85, 60, 1., 0.)
+                elif w == 2:                                                                     # waterfall: silver curtains pour off every ledge
+                    age = clk - t0 - i * .03; el = np.radians(np.linspace(-4, 14, 6)); job = (*fan(side, el, np.linspace(45, 175, 6)), 2.3, SILVER, VIOLET, 46, .10, .35, 40, .95, .5)
+                elif w == 3:                                                                     # blades: level beams, longest in the middle
+                    age = clk - t0 - abs(i - 3.5) * .06; job = (*fan(side, np.radians([-2., 2.]), 285 - abs(i - 3.5) * 32), 1.7, LIME, WHITE, 6, .05, .9, 60, 1., 0.)
+                elif w == 4:                                                                     # sweep: the angle turns from tier to tier
+                    age = clk - t0 - i * .10; el = np.radians(-22 + i * 13 + np.array([-5., 0, 5.])); job = (*fan(side, el, 235.), 1.8, GOLD, RED, 14, .05, .85, 56, 1., 0.)
+                elif w == 5:                                                                     # crossing diagonals: odd tiers up, even tiers down
+                    age = clk - t0 - i * .05; el = np.radians((44 if i % 2 else -18) + np.array([-3., 3.])); job = (*fan(side, el, 215.), 1.7, PINK, VIOLET, 10, .05, .85, 52, 1., 0.)
+                else:                                                                            # finale: wide wings, colour graded along the tower
+                    m = i / 7; a, b = [(BLUE, PINK), (GOLD, RED), (VIOLET, GOLD), (PINK, BLUE)][w - 6]; age = clk - t0 - (i if w % 2 else 7 - i) * .06
+                    el = np.radians(np.linspace(0, 50, 5) + g.uniform(-3, 3, 5)); job = (*fan(side, el, (178 + 6 * i) * g.uniform(.9, 1.08, 5)), 2.1, a * (1 - m) + b * m, WHITE * .5 + a * .5, 28, .08, .8, 44, 1., 0.)
+                vx, vy, life, *rest = job
+                if 0 < age < life: rays(x, y, vx, vy, age, life, *rest); light += rest[0] * np.exp(-age * 2.2) * .035
+    out = {}
+    for name, store in layers.items():
+        buf, ang = np.zeros((ROWS, COLS, 3), np.float32), np.full((ROWS, COLS), -1)
+        if store[0]:
+            X, Y, C, A, D = map(np.concatenate, store); splat(buf, ang, X, Y, C, A)
+            ang = np.where(ang >= 0, np.round(-D[ang] / (np.pi / 4) + 2).astype(int) % 4, -1)  # 0 | 1 / 2 - 3 backslash
+        out[name] = buf, ang
+    return out, light, glow, lamps
+
+
+up = lambda a: np.repeat(np.repeat(a, SS, 0), SS, 1)
+QX, QY = (np.arange(COLS) + .5)[None] * CW, (np.arange(ROWS) + .5)[:, None] * CH
+def smoke(clk, lamps):
+    """Smoke that the wind carries to the right. It has no colour of its own, only what the shells throw on it: (lit colour, density) for behind and in front of the tower."""
+    if clk < FIRE: return None
+    lit = np.zeros((ROWS, COLS, 3), np.float32)
+    for x, y, a, b, c in lamps: lit += np.exp(-((QX - x) / a)**2 - ((QY - y) / b)**2)[..., None] * c
+    x, y = np.broadcast_arrays(QX / 210, QY / 170); go = smooth(FIRE + .3, FIRE + 3.2, clk) * smooth(1230, 1000, QY); wind = clk - FIRE
+    back = smooth(.30, .62, fbm(x - wind * .20, y + wind * .06, 4)) * go; front = smooth(.50, .74, fbm(x * 1.5 - wind * .42 + 9, y * 1.7 + wind * .08 + 4, 4)) * go * smooth(300, 620, QX)
+    lit = lit / (1 + .9 * lit.max(-1, keepdims=True))                                            # overlapping lights must not burn out
+    return up(lit * back[..., None]), up(back), up(lit * front[..., None]), up(front)
+
+
+# ---------------------------------------------------------------- one frame
+def compose(T, now, clk):
+    """Glyphs, colours, cells and brightness of one moment. now = 99 means everything is built."""
+    over = lambda img, c, a: img * (1 - a[..., None]) + c * a[..., None]
+    fire, light, glow, lamps = fireworks(clk); flash = light * 1.0
+    k, _ = grow(now, 1.9, .3, 0, HY); img = (S["sky"] + flash * .016) * k[..., None]
+    for x, y, rad, c in glow: img = img + c * np.exp(-((PX - x)**2 + (PY - y)**2) / rad**2)[..., None]
+    haze = smoke(clk, lamps); show = smooth(FIRE, FIRE + .5, clk)
+    if haze: img = img * (1 - .35 * haze[1][..., None]) + haze[0] * 1.35
+    k, h = grow(now, 2.0, .4, 1000, HY); img = over(img, S["hcol"] * (1 + flash * .8), S["hill"][..., 0] * k)
+    breathe = .80 + .20 * np.sin(2 * np.pi * T / DUR * 7 + S["wph"]); body = S["base"] + S["win"] * breathe[..., None] + S["roofs"][..., None] * (flash * .30 + MAIN * .05 * (now > RISE))
+    k, h = grow(now, 2.1, .6, 960, HY); a = S["far"] * k; img = over(img, body * .72 + V(.030, .042, .090) + flash * .05, a) + WARM * (h * S["far"] * .5)[..., None]
+    img = img + (np.exp(-((PY - HY + 50) / 75)**2) * k)[..., None] * (V(.035, .045, .085) + WARM * .05 + flash * .10)      # mist that lifts the skyline off the near blocks
+    k, h = grow(now, 2.2, .9, 960, 1300); town = S["near"] * k; hot = WARM * (h * S["near"] * .5)[..., None]
+    # tower: one step at a time, each with a quick rise and a short rest
+    n = (now - RISE) / PER; done = np.floor(n) + smooth(0, .72, n % 1); age = done - S["tstep"]; seen = S["tcov"] * (age > 0) * ~(S["ontower"])
+    edge = np.exp(-np.clip(age, 0, None) * 9) * (age > 0) * (n < 11.5); col = S["tower"] * (.92 + .08 * np.sin(2 * np.pi * T / DUR * 5 - S["ty"] / 60))[..., None]
+    run = clk - RUN
+    if 0 < run < 2.1:                                                                            # countdown light climbs the tower, faster every time
+        col = col * (1 - .35 * smooth(0, .2, run) * smooth(2.1, 1.9, run)); lap = [(0, .85), (.85, .65), (1.5, .5)]
+        for s, l in lap:
+            if s <= run < s + l: col = col + LEDGE * (np.exp(-((S["ty"] - (run - s) / l * NECK) / 15)**2) * S["turn"] * 1.1)[..., None]
+    beacon = smooth(BEACON, BEACON + .25, now); mast = S["ty"] > NECK; col = np.where(mast[..., None], col * (1 - beacon) + V(1.15, 1.05, .82) * beacon, col) + (flash * S["lip"][..., None] * .25)
+    if show: col = col * (1 - .20 * show * ~mast)[..., None] + flash * ((S["lip"] * .5 + S["turn"] * .10) * show)[..., None]       # the tower goes darker against the lit smoke, its ledges catch the colour
+    img = over(img, col, seen) + LEDGE * (edge * S["tcov"] * .9)[..., None]
+    halo = np.exp(-np.hypot(PX - CX, PY - sy(TIP - 4)) / 34) * beacon * (.75 + .25 * np.sin(2 * np.pi * T / DUR * 13)); img = img + V(1, .88, .60) * (halo * .75)[..., None]
+    if haze: img = img * (1 - .30 * haze[3][..., None]) + haze[2] * 1.2
+    img = over(img, body * (1 - .12 * show) + S["near"][..., None] * np.exp(-((PY - HY - 70) / 80)**2)[..., None] * flash * .16, town) + hot
+    # crowd in front, rim light from whatever is burning ahead of it
+    k, h = grow(now, 2.6, .9, 1225, TOP); a = S["ccov"] * k; rim = MAIN * .30 * smooth(RISE, BEACON - .7, now) + WARM * .26 + flash * .36 + V(.03, .05, .10)
+    img = over(img, S["ccol"] * (.8 + flash * .15) + S["crim"][..., None] * rim + S["phone"][..., None] * V(.72, .90, 1.05) * (.85 + .15 * np.sin(2 * np.pi * T / DUR * 9 + PX * .02)[..., None]), a) + WARM * (h * S["ccov"] * .35)[..., None]
+    cells = pool(img); tc, cc = pool(seen[..., None])[..., 0], pool(a[..., None])[..., 0]
+    cells = cells * (1 + flow(T, DUR, 11, 7) * np.where(tc > .3, .13, np.where(cc > .3, .10, .24)))[..., None]
+    gi, ink, lum = glyphs(cells, tc * (1 - cc))
+    stars(gi, ink, lum, STARS, T, DUR, smooth(2.0, 2.5, now) * (1 - .5 * np.clip(flash.max(), 0, 1)))
+    tw = pool(town[..., None])[..., 0]; open_ = (tc < .3) & (tw < .4) & (cc < .3); thin = 1 - .5 * haze[1][::SS, ::SS] if haze else 1.; bright = lum
+    for (fb, an), free, dim in ((fire["far"], open_, thin), (fire["mid"], open_, 1.), (fire["near"], cc < .3, 1.)):
+        fl = fb.max(-1) * dim; on = (fl > np.maximum(.05, lum * 1.05)) & free; hue = fb / np.maximum(fb.max(-1), 1e-3)[..., None]
+        gi = np.where(on, np.where(fl > .80, RAMP.index("*"), len(RAMP) + an), gi); ink = np.where(on[..., None], hue * np.clip(fl, 0, 1)[..., None]**.55, ink)
+        cells = np.where(on[..., None], np.maximum(cells * .55, fb * .85), cells); bright = np.where(on, np.maximum(bright, fl), bright)
+    return gi, ink, cells, bright, int(np.clip(np.floor(done / 11 * 101), 0, 101))
+
+
+def render(t):
+    gi, ink, cells, bright, floors = compose(t + DUR, 99., t + DUR) if t < HOOK + WIPE else compose(t, t, t)
+    if HOOK < t < HOOK + WIPE:                                                                    # glyph by glyph, never through black
+        new = compose(t, t, t); on = HC < (t - HOOK) / WIPE; floors = new[4]
+        gi, ink, cells, bright = (np.where(on if a.ndim == 2 else on[..., None], b, a) for a, b in zip((gi, ink, cells, bright), new))
+    return paint(gi, ink, cells, 99.), f"lit {int(((bright > .15) & (gi > 0)).sum()):>6,}   floor {floors:>3}"
+
+
+CODE = [("sky = night(stars=240) + hills(taipei)", 2.1, 2.4), ("street = blocks(windows=warm)", 2.4, 2.7), ("crowd = people(look=up)", 2.7, 2.95), ("for tier in range(8): tower.stack(tier)", 2.95, 7.5),
+        ("spire.light()", 8.2, 8.9), ("countdown(tower, 3, 2, 1)", 9.3, 11.1), ("while midnight: fireworks(tower)", 11.5, 13.1)]
+if __name__ == "__main__": Show("taipei101.py", DUR, CODE, render, prepare, line0=101).main()

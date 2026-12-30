@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+# (c) 2026 pixel.weimake. You may download, run and study this program.
+# No commercial use. Do not republish it or its output as your own.
+"""santa_villa.py - an original villa with inflatable Santas climbing all over it,
+in coloured glyphs. No image or model assets. Shares helpers with make_sleigh_v3.py.
+Usage: make_villa.py still OUT.png T | video OUT.mp4"""
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+import multiprocessing as mp, re, subprocess, sys
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "sleigh"))
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from make_sleigh_v3 import (V, W, H, TOP, CW, CH, SS, COLS, ROWS, GW, GH, PX, PY, MONO, RAMP, ATLAS, ORDER, BAYER, HC, KEY,
+                            norm, smooth, capsule, chain, ellipsoid, box, smin, noise, fbm, pool)
+
+FPS, DUR = 60, 28.0
+# opening flash of the finished picture (continues the last second, so the clip loops), wipe, then the build
+HOOK, WIPE = .85, .45
+SKY0, HOUSE0, HOUSE1, WIN0, BULB0, POP0, POP_GAP = 1.35, 2.2, 5.8, 6.0, 7.8, 9.8, .95
+BULB_RUN = 1.6
+# ---------------------------------------------------------------- camera: shift lens, verticals stay vertical
+EYE, YAW, PPU, GROUND_Y = V(-6.2, 3.4, 22.), .27, 101., 1328.
+FWD, RIGHT, UP = V(np.sin(YAW), 0, -np.cos(YAW)), V(np.cos(YAW), 0, np.sin(YAW)), V(0, 1, 0)
+DEPTH = float((V(0, 0, .5) - EYE) @ FWD)
+SX0 = 545 - PPU * float((V(0, 0, .5) - EYE) @ RIGHT)
+HY = GROUND_Y - PPU * float(EYE[1])                      # screen height of the horizon
+RAY = norm(FWD * DEPTH + ((PX - SX0) / PPU)[..., None] * RIGHT + ((HY - PY) / PPU)[..., None] * UP).reshape(-1, 3).astype(np.float32)
+def project(p):
+    q = np.asarray(p, np.float32) - EYE; k = DEPTH / (q @ FWD)
+    return SX0 + (q @ RIGHT) * k * PPU, HY - q[..., 1] * k * PPU, np.linalg.norm(q, axis=-1)
+LIGHT = norm(V(-.55, .62, .72))
+
+# ---------------------------------------------------------------- house: boxes (centre, half size, roll, material)
+WALL, STONE, TRIM, ROOF, SNOW, GLASS, FRAME, DOOR, RAIL, WOOD, HEDGE, GROUND = range(1, 13)
+LX, LW, LZ = -2.45, 1.80, .9                              # left wing: centre, half width, front plane
+BOX = []
+def add(c, h, m, roll=0.): BOX.append((V(*c), V(*h), roll, m))
+def window(x, y, z, w, h, n):
+    add((x, y, z + .02), (w, h, .03), GLASS); f = .07
+    for s in (-1, 1): add((x + s * (w + f), y, z + .05), (f, h + 2 * f, .09), FRAME); add((x, y + s * (h + f), z + .05), (w, f, .09), FRAME)
+    for i in range(1, n): add((x - w + 2 * w * i / n, y, z + .04), (.03, h, .04), FRAME)
+    add((x, y - h - .19, z + .12), (w + .22, .06, .17), TRIM); add((x, y - h - .10, z + .12), (w + .20, .035, .16), SNOW)
+def build():
+    add((LX, 4.4, LZ - 3), (LW, 4.4, 3), WALL); add((1.8, 4.3, -3), (2.5, 4.3, 3), WALL)
+    add((LX, .55, LZ - 2.95), (LW + .07, .55, 3.02), STONE); add((1.8, .45, -2.95), (2.52, .45, 3.02), STONE)
+    for y in (3.0, 5.95): add((LX, y, LZ - 2.95), (LW + .08, .09, 3.05), TRIM)
+    # gable: stacked courses fill the triangle, two slabs carry the snow
+    rise, n = 1.75, 14
+    for i in range(n): add((LX, 8.8 + rise * (i + .5) / n, LZ - 3), (LW * (1 - (i + .5) / n), rise / n / 2 + .002, 2.98), WALL)
+    a, ln = np.arctan2(rise, LW), np.hypot(rise, LW) / 2 + .20
+    for s in (-1, 1):
+        cx, cy = LX + s * (LW / 2 + .10), 8.8 + rise / 2 - .06
+        add((cx, cy, LZ - 2.8), (ln, .08, 3.25), ROOF, -s * a); add((cx + s * .06, cy + .14, LZ - 2.8), (ln, .08, 3.22), SNOW, -s * a)
+    add((1.8, 8.72, -2.9), (2.62, .20, 3.1), TRIM); add((1.8, 8.97, -2.9), (2.60, .07, 3.08), SNOW)
+    window(LX, 7.35, LZ, .82, .68, 2); window(LX, 4.45, LZ, .82, .72, 2); window(LX, 1.65, LZ, 1.0, .68, 3)
+    window(1.95, 7.05, 0, 1.70, .92, 4); window(1.95, 4.15, 0, 1.70, .92, 4)
+    for y in (3.0, 5.95):                                 # balconies
+        add((1.95, y, .75), (2.30, .13, .80), TRIM); add((1.95, y + .98, 1.50), (2.30, .05, .06), RAIL); add((1.95, y + 1.05, 1.50), (2.28, .03, .07), SNOW)
+        for x in np.linspace(-.30, 4.20, 19): add((x, y + .55, 1.50), (.022, .43, .022), RAIL)
+    add((.75, 1.25, .04), (.62, 1.25, .06), DOOR); add((.75, 2.62, .5), (.95, .06, .55), TRIM); window(2.95, 1.5, 0, .85, .75, 2)
+    for i in range(3): add((.75, .06 + .10 * i, 1.4 - .35 * i), (1.0 - .06 * i, .06, .55), STONE)
+    for x, w in ((-4.0, .5), (-2.5, .95), (3.1, 1.15)): add((x, .30, 2.4 if x < 0 else 1.7), (w, .32, .30), HEDGE); add((x, .65, 2.4 if x < 0 else 1.7), (w - .04, .05, .27), SNOW)
+    y0, z0, y1, z1 = 0, 2.75, 6.0, 1.10                    # leaning ladder
+    for i in range(15): k = (i + .5) / 15; add((-3.72, y0 + (y1 - y0) * k, z0 + (z1 - z0) * k), (.30, .035, .035), WOOD)
+    for i in range(40):
+        k = (i + .5) / 40
+        for s in (-1, 1): add((-3.72 + s * .32, y0 + (y1 - y0) * k, z0 + (z1 - z0) * k), (.045, .085, .05), WOOD)
+    for i in range(12): add((-1.05, 3.85 + .40 * i, 1.02), (.27, .035, .035), FRAME)          # rope ladder for the small ones
+    for s in (-1, 1): add((-1.05 + s * .28, 6.15, 1.02), (.028, 2.45, .028), FRAME)
+build()
+
+def cast(o, d, tmax=1e9, shadow=False):
+    """Nearest box hit for many rays; o may be one point or one per ray."""
+    n = len(d); best, idx, ax = np.full(n, tmax, np.float32), np.full(n, -1), np.zeros(n, int); hit = np.zeros(n, bool)
+    for i, (c, h, roll, m) in enumerate(BOX):
+        q, e = o - c, d
+        if roll:
+            co, si = np.cos(roll), np.sin(roll); Rm = np.array([[co, -si, 0], [si, co, 0], [0, 0, 1]], np.float32); q, e = q @ Rm, d @ Rm
+        with np.errstate(divide="ignore", invalid="ignore"): inv = 1 / np.where(np.abs(e) < 1e-7, 1e-7, e)
+        a, b = -q * inv, np.abs(inv) * h; lo, hi = a - b, a + b; near_, far = lo.max(-1), hi.min(-1)
+        if shadow: hit |= (near_ < far) & (far > .02) & (near_ > -.5); continue
+        k = (near_ < far) & (near_ > .01) & (near_ < best); best[k] = near_[k]; idx[k] = i; ax[k] = lo.argmax(-1)[k]
+    return hit if shadow else (best, idx, ax)
+
+# ---------------------------------------------------------------- fairy lights
+BULB_C = [V(1, .22, .14), V(1, .72, .22), V(.18, .95, .42), V(.25, .60, 1.0)]
+def swag(a, b, n, sag): u = np.linspace(0, 1, n); p = V(*a) + (V(*b) - V(*a)) * u[:, None]; p[:, 1] -= sag * np.abs(np.sin(u * np.pi * max(1, round(n / 9)))); return p
+BULBS = np.concatenate([swag((LX - 2.0, 8.75, 1.45), (LX, 10.62, 1.45), 15, 0), swag((LX, 10.62, 1.45), (LX + 2.0, 8.75, 1.45), 15, 0), swag((-.55, 8.50, .28), (4.35, 8.50, .28), 28, .22),
+    swag((-.30, 6.90, 1.58), (4.22, 6.90, 1.58), 27, .30), swag((-.30, 3.95, 1.58), (4.22, 3.95, 1.58), 27, .30), swag((-4.2, 5.8, 1.0), (-.66, 5.8, 1.0), 18, .16), swag((-4.45, .75, 2.72), (-1.6, .75, 2.72), 14, .1), swag((2.0, .72, 2.0), (4.2, .72, 2.0), 11, .1)])
+def twinkle(t): i = np.arange(len(BULBS)); return .72 + .28 * np.sin(2 * np.pi * t / DUR * 20 + i * 2.4)
+
+ALB = {WALL: V(.34, .40, .52), STONE: V(.24, .25, .31), TRIM: V(.60, .63, .70), ROOF: V(.16, .13, .17), SNOW: V(.82, .90, 1.0), GLASS: V(.1, .1, .1), FRAME: V(.62, .60, .58),
+       DOOR: V(.10, .34, .24), RAIL: V(.20, .20, .26), WOOD: V(.66, .40, .17), HEDGE: V(.05, .26, .13), GROUND: V(.55, .66, .82)}
+WARM = [(LX, 7.35, 1.9, 1.), (LX, 4.45, 1.9, 1.), (LX, 1.65, 1.9, 1.), (1.2, 7.05, .8, 1.), (2.8, 7.05, .8, 1.), (1.2, 4.15, .8, 1.), (2.8, 4.15, .8, 1.), (2.95, 1.5, .9, 1.), (.75, 2.35, .8, 1.5)]
+STATIC = {}
+def house():
+    """Everything that never moves: positions, unlit colours and shadows, computed once."""
+    if STATIC: return STATIC
+    s, idx, ax = cast(EYE, RAY); g = np.where(RAY[:, 1] < -1e-4, -EYE[1] / np.minimum(RAY[:, 1], -1e-4), 1e9); ground = g < s; s = np.where(ground, g, s)
+    on = np.flatnonzero(((idx >= 0) & ~ground) | (ground & (s < 60))); p = EYE + RAY[on] * s[on, None]; n = len(on); N, M, alb, emit = np.zeros((n, 3), np.float32), np.zeros(n, int), np.zeros((n, 3), np.float32), np.zeros((n, 3), np.float32)
+    gr = ground[on]; N[gr] = V(0, 1, 0); M[gr] = GROUND
+    for i, (c, h, roll, m) in enumerate(BOX):
+        k = np.flatnonzero((idx[on] == i) & ~gr)
+        if not len(k): continue
+        a = ax[on[k]]; e = np.zeros((len(k), 3), np.float32); co, si = np.cos(roll), np.sin(roll); Rm = np.array([[co, -si, 0], [si, co, 0], [0, 0, 1]], np.float32)
+        e[np.arange(len(k)), a] = -np.sign((RAY[on[k]] @ Rm)[np.arange(len(k)), a]); N[k] = e @ Rm.T; M[k] = m
+        if m == GLASS:                                   # curtains, lamp glow and a tiny tree inside each room
+            u, v = (p[k, 0] - c[0]) / h[0], (p[k, 1] - c[1]) / h[1]; cur = smooth(.60, .72, np.abs(u)) * (.75 + .25 * np.sin(u * 50)); glow = .62 + .55 * np.exp(-((u + .1)**2 + (v - .5)**2) * 1.6)
+            emit[k] = (V(1.18, .70, .24) * glow[:, None]) * (1 - .38 * cur)[:, None]
+    for m, c in ALB.items(): alb[M == m] = c
+    x, y, z = p.T; u = np.where(np.abs(N[:, 0]) > .5, z, x)
+    w = M == WALL; brick = (np.abs((y * 4.2) % 1 - .5) > .43) | (np.abs((u * 1.9 + .5 * (np.floor(y * 4.2) % 2)) % 1 - .5) > .47); alb[w] *= (np.where(brick, .62, 1) * (.80 + .4 * fbm(u * 1.4 + 40, y * 1.4 + 40, 4)))[w, None]
+    hd = M == HEDGE; alb[hd] *= (.4 + 1.3 * noise(x * 9 + 90, y * 9 + z * 9 + 90))[hd, None]
+    alb[gr] *= (.55 + .55 * fbm(x[gr] * .8 + 40, z[gr] * 1.7 + 80, 4))[:, None]; path = gr & (np.abs(x - .75) < .62) & (z > 1); alb[path] *= V(1.15, .85, .66)
+    dr = M == DOOR; r = np.hypot(x - .75, y - 1.75); alb[dr & (np.abs(r - .30) < .09)] = V(.10, .75, .25); alb[dr & (np.hypot(x - .75, y - 1.45) < .09)] = V(1, .1, .1)
+    sh = np.ones(n, np.float32); lit = np.flatnonzero(N @ LIGHT > 0); sh[lit] = 1 - cast(p[lit] + N[lit] * .01, np.repeat(LIGHT[None], len(lit), 0), shadow=True) * .85
+    warm = np.zeros((len(WARM), n), np.float32)
+    for i, (a, b, c, pw) in enumerate(WARM): d = V(a, b, c) - p; r2 = (d * d).sum(-1); warm[i] = pw * np.clip((N * d).sum(-1) / np.sqrt(r2) * .6 + .4, 0, 1) / (1 + 2.6 * r2)
+    up_ = np.exp(-np.maximum(y, 0) / 3.2) * np.clip(N[:, 2] + .3, 0, 1) * .55        # garden uplights
+    fairy = np.zeros((4, n), np.float32)
+    for i, b in enumerate(BULBS): d = b - p; r2 = (d * d).sum(-1); fairy[i % 4] += np.clip((N * d).sum(-1) / np.sqrt(r2 + 1e-4) * .6 + .4, 0, 1) / (1 + 30 * r2)
+    panes = [i for i, b in enumerate(BOX) if b[3] == GLASS]; pane = np.full(n, -1)
+    for k, i in enumerate(panes): pane[idx[on] == i] = [0, 1, 2, 3, 5, 7][k]
+    cell = np.repeat(np.repeat(HC, SS, 0), SS, 1).reshape(-1)[on]; born = np.where(gr, SKY0 + .15 + .5 * cell, HOUSE0 + (HOUSE1 - HOUSE0 - .35) * np.clip(y / 10.8, 0, 1) + .35 * cell)
+    fade = np.exp(-np.maximum(s[on] - 26, 0) / 14)[:, None]
+    STATIC.update(on=on, p=p, N=N, M=M, alb=alb, emit=emit, sh=sh, warm=warm, uplight=up_, pane=pane, born=born, fairy=fairy, s=np.where((idx >= 0) | (ground & (s < 60)), s, 1e6), fade=fade, sky=sky()); return STATIC
+def sky():
+    v = np.clip(PY / HY, 0, 1)[..., None]; c = V(.010, .018, .062) * (1 - v) + V(.055, .115, .255) * v
+    for base, amp, f, col, sd in ((985, 210, 300, V(.050, .095, .175), 4), (1090, 150, 200, V(.030, .066, .125), 9)):
+        h = base - amp * (fbm(PX / f + sd + 9, PX * 0 + sd, 5) - .35) * 1.6; sn = smooth(.45, .62, fbm(PX / 52 + 40, PY / 60 + sd + 40, 4)); a = smooth(-3, 3, PY - h)[..., None]; c = c * (1 - a) + (col + V(.13, .19, .27) * sn[..., None]) * a
+    r = np.random.default_rng(5)
+    for x in np.sort(np.r_[r.uniform(-30, 160, 9), r.uniform(930, 1110, 9)]):
+        b, h = r.uniform(1215, 1262), r.uniform(190, 400); k = (b - PY) / h; tier = (k * 7) % 1; w = h * .24 * np.clip(1 - k, 0, 1)**.85 * (.6 + .5 * (1 - tier)) * (.85 + .3 * noise(PX / 5, PY / 5))
+        m = (k > 0) & (k < 1) & (np.abs(PX - x) < w); c[m] = (V(.016, .062, .070) + V(.24, .34, .42) * (smooth(.5, .95, 1 - tier) * .8)[..., None])[m]
+    return c.astype(np.float32)
+
+# ---------------------------------------------------------------- inflatable Santa, facing +z, about 1.9 tall
+RED, FUR, BLACK, SKIN, GOLD, BEARD, EYES, MITT, GIFT = range(20, 29)
+SALB = {RED: V(.95, .035, .045), FUR: V(.95, .95, .96), BLACK: V(.045, .04, .055), SKIN: V(1.0, .62, .44), GOLD: V(1, .72, .18), BEARD: V(.97, .96, .95), EYES: V(.02, .02, .03), MITT: V(.05, .58, .22), GIFT: V(.10, .34, .95)}
+def rot_y(p, a): c, s = np.cos(a), np.sin(a); return np.stack([p[..., 0] * c - p[..., 2] * s, p[..., 1], p[..., 0] * s + p[..., 2] * c], -1)
+def santa(p, P):
+    y = p[..., 1]; body = smin(ellipsoid(p, (0, -.06, 0), (.40, .40, .36)), ellipsoid(p, (0, .22, 0), (.29, .24, .25)), .12)
+    red, fur, boot, mitt = [body], [], [], []
+    for s, h in zip((-1, 1), P["hands"]):
+        a, b = V(s * .27, .26, 0), V(*h); e = V(*P["elbows"][(s + 1) // 2]) if "elbows" in P else (a + b) / 2 + V(s * .13, -.05, .02); w = b + norm(e - b) * .13
+        red.append(chain(p, [a, e, w], [.125, .120, .105])); fur.append(capsule(p, w + norm(e - b) * .035, w - norm(e - b) * .02, .135, .135)); mitt.append(capsule(p, b, b + norm(b - e) * .05, .115, .095))
+    for s, f in zip((-1, 1), P["feet"]):
+        a, b = V(s * .18, -.28, 0), V(*f); e = V(*P["knees"][(s + 1) // 2]) if "knees" in P else (a + b) / 2 + V(s * .10, .03, .12); w = b + norm(e - b) * .17
+        red.append(chain(p, [a, e, w], [.175, .155, .125])); fur.append(capsule(p, w + norm(e - b) * .04, w - norm(e - b) * .01, .155, .155)); boot.append(np.minimum(capsule(p, w, b, .120, .125), capsule(p, b, b + V(0, -.02, .17), .125, .105)))
+    fur.append(np.maximum(body - .035, np.abs(y + .33) - .065)); belt = np.maximum(body - .022, np.abs(y + .10) - .055)
+    buckle = np.maximum(np.maximum(np.abs(p[..., 0]), np.abs(y + .10)) - .10, np.abs(body - .03) - .02); buckle = np.where(p[..., 2] > 0, buckle, 9)
+    q = rot_y(p - V(0, .56, .02), P.get("look", 0)); face = ellipsoid(q, (0, 0, 0), (.225, .225, .215)); wag = P.get("wag", 0)
+    hat = chain(q, [(0, .13, -.01), (.03, .30, -.03), (.13 + wag * .3, .45, -.06), (.27 + wag, .43, -.08)], [.205, .150, .095, .055]); pom = np.linalg.norm(q - V(.31 + wag * 1.1, .38, -.08), axis=-1) - .090
+    brim = np.hypot(np.hypot(q[..., 0], q[..., 2]) - .185, q[..., 1] - .115) - .062
+    beard = smin(ellipsoid(q, (0, -.17, .11), (.205, .21, .14)), ellipsoid(q, (0, -.03, -.05), (.235, .15, .17)), .05); mous = np.minimum(*[ellipsoid(q, (s * .075, -.055, .215), (.095, .042, .05)) for s in (-1, 1)])
+    eyes = np.minimum(*[np.linalg.norm(q - V(s * .085, .035, .198), axis=-1) - .046 for s in (-1, 1)]); nose = np.linalg.norm(q - V(0, -.005, .235), axis=-1) - .052
+    m = np.minimum.reduce
+    if P.get("sack"): mitt += [ellipsoid(p, (.04, .12, -.40), (.25, .27, .19)), ellipsoid(p, (.04, .42, -.36), (.10, .07, .08))]
+    gift = []
+    if "gift" in P:
+        g = V(*P["gift"]); g0 = box(p, g, (.21, .17, .14), r=.02); band = np.minimum(np.abs(p[..., 0] - g[0]), np.abs(p[..., 1] - g[1])) - .045
+        gift = [(g0, GIFT), (m([np.maximum(g0 - .012, band)] + [ellipsoid(p, g + V(s_ * .075, .235, 0), (.085, .055, .05)) for s_ in (-1, 1)]), GOLD)]
+    return gift + [(np.minimum(m(red), hat), RED), (m(fur + [pom, brim]), FUR), (np.minimum(m(boot), belt), BLACK), (m(mitt), MITT), (np.minimum(face, nose), SKIN), (buckle, GOLD), (np.minimum(beard, mous), BEARD), (eyes, EYES)]
+def sdf(p, P):
+    q = santa(p, P); D = np.stack([d for d, _ in q]); k = D.argmin(0); return np.take_along_axis(D, k[None], 0)[0], np.array([m for _, m in q])[k]
+
+# kind, position, size, facing (0 = toward us, pi = toward the wall), roll, phase
+PI = np.pi
+CAST = [("ridge", (LX, 11.12, 1.14), .74, -.12, 0, 4.4), ("wave", (LX, 7.02, 1.12), 1.0, .1, 0, 1.0), ("climb", (-1.05, 6.45, 1.38), .70, PI, 0, .06), ("climb", (-1.05, 4.45, 1.38), .70, PI, 0, .0), ("gift", (LX, 4.08, 1.12), 1.0, -.05, 0, 3.4),
+        ("climb", (-3.72, 2.60, 2.46), .95, PI, 0, .55), ("sit", (2.60, 9.47, -.12), .98, -.2, 0, 1.7), ("hang", (3.60, 6.02, 1.80), .95, PI, 0, 2.6), ("wave", (1.75, 3.95, .80), 1.45, .05, 0, .2), ("stand", (2.15, .91, 3.5), 1.0, -.3, 0, 2.0)]
+# what each climber holds on to: (one step in world space, steps per climb, hand and foot height, half width of the grip)
+GRIP = {2: (V(0, .4, 0), 3, .857, .857, .34), 3: (V(0, .4, 0), 3, .857, .857, .34), 5: (V(0, .4, -.11), 3, .842, .842, .30)}
+CLIP = {1: 6.62, 4: 3.68, 8: 3.14}                                # leaning out of a window or over a rail: nothing shows below the floor
+GIANT = 8
+POP_ORDER = np.argsort(np.argsort([c[1][1] + .9 * np.sin(k * 2.7) for k, c in enumerate(CAST)]))   # roughly bottom to top
+def waving(w, side=-1):
+    """Shoulder and elbow stay put, the forearm swings; the hand rests between bursts."""
+    out = .38 + (.10 + .38 * smooth(-.5, .4, np.sin(w * .5 + .6))) * np.sin(w * 2); e = (side * .53, .36, .10); return (e[0] + side * .42 * np.sin(out), e[1] + .42 * np.cos(out), .16), e
+def glance(w):
+    """0 = eyes on the wall, 1 = a slow look back over the shoulder."""
+    return float(smooth(-.1, .75, np.sin(w / 3)))
+def pose(kind, w):
+    a, b = np.sin(w), np.cos(w); P = dict(wag=.04 * np.sin(w + 1), look=0.)
+    if kind == "climb": P.update(sack=True)                                          # hands and feet are placed by gait()
+    elif kind == "hang": lag = .13 * np.sin(w - .8); P.update(hands=[(-.30, .98, .16), (.30, .98, .16)], feet=[(-.17 + lag, -.93, .03), (.17 + lag, -.90, .08)], look=LOOK * 1.35 * glance(w))
+    elif kind == "gift": y = -.02 + .07 * smooth(-.3, .6, np.sin(w)); P.update(gift=(0, y, .52), hands=[(-.25, y - .06, .50), (.25, y - .06, .50)], elbows=[(-.50, -.04, .20), (.50, -.04, .20)], feet=[(-.2, -.85, 0), (.2, -.85, 0)], look=.42 * np.sin(w / 3))   # shows off a present
+    elif kind == "sit": h, e = waving(w); P.update(hands=[h, (.52, -.34, .10)], elbows=[e, (.52, -.02, -.04)], feet=[(-.21, -.74, .52 + .09 * a), (.21, -.74, .52 - .09 * a)], knees=[(-.20, -.32, .46), (.20, -.32, .46)], look=.12 * np.sin(w * .5))
+    elif kind == "ridge": (h, e), (h2, e2) = waving(w), waving(w + PI / 2, 1); P.update(hands=[h, h2], elbows=[e, e2], feet=[(-.66, -.74 + .04 * a, .20), (.66, -.74 - .04 * a, .20)], knees=[(-.42, -.38, .26), (.42, -.38, .26)], look=.15 * np.sin(w * .5))   # astride the roof ridge
+    elif kind == "wave": h, e = waving(w); P.update(hands=[h, (.44, -.22, .40)], elbows=[e, (.52, .02, .14)], feet=[(-.2, -.85, 0), (.2, -.85, 0)], look=.15 * np.sin(w * .5))
+    else: h, e = waving(w); P.update(hands=[h, (.47, -.20, .22)], elbows=[e, (.55, .06, .06)], feet=[(-.22, -.80, .02), (.22, -.80, .02)], look=.12 * np.sin(w * .5))
+    return P
+LOOK, TWIST = 1, .30                                                 # over the shoulder nearer to the camera
+def gait(i, t, c, size, Rm0):
+    """Climb a few steps, rest, climb back down. One diagonal pair of limbs moves while the other holds its rung."""
+    step, n, hy, fy, hx = GRIP[i]; u = (2 * t / DUR + CAST[i][5]) % 1; u = n * (np.clip(u / .32, 0, 1) - np.clip((u - .5) / .32, 0, 1)); k = min(int(u), n - 1); f = u - k
+    pair = [(k + smooth(0, .5, f), np.sin(PI * np.clip(f * 2, 0, 1))), (k + smooth(.5, 1, f), np.sin(PI * np.clip(f * 2 - 1, 0, 1)))]; at = c + step * (pair[0][0] + pair[1][0]) / 2
+    def hold(s, y, x, z, p): return c + Rm0 @ (V(s * x, y, z) * size) + step * p[0] - Rm0[:, 2] * (.13 * size * p[1])
+    sole = -fy + .13
+    return at, [hold(-1, hy, hx, .36, pair[0]), hold(1, hy, hx, .36, pair[1])], [hold(-1, sole, hx * .72, .26, pair[1]), hold(1, sole, hx * .72, .26, pair[0])], pair[0][0] - pair[1][0]
+def matrix(face, roll, pitch):
+    cy, sy, cr, sr, cp_, sp_ = np.cos(face), np.sin(face), np.cos(roll), np.sin(roll), np.cos(pitch), np.sin(pitch)
+    return (np.array([[cr, -sr, 0], [sr, cr, 0], [0, 0, 1]]) @ np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]) @ np.array([[1, 0, 0], [0, cp_, -sp_], [0, sp_, cp_]])).astype(np.float32)    # local -> world
+
+def inflate(i, now):
+    """Growth of one balloon: (scale with a springy overshoot, age 0..1)."""
+    a = np.clip((now - POP0 - POP_ORDER[i] * POP_GAP) / 1.05, 0, 1); return (0., 0.) if a <= 0 else (1., 1.) if a >= 1 else (float(1 - np.exp(-5.5 * a) * np.cos(a * 9.5)), float(a))
+def render_santa(i, t, now, out, dep, ids, shade_house):
+    grow, age = inflate(i, now)
+    if grow < .06: return
+    kind, c, size, face, roll, ph = CAST[i]; w = 2 * PI * t / DUR * 12 + ph * (1 if i not in GRIP else 20); P = pose(kind, w); c = V(*c); wob = .035 * np.sin(w * .5 + ph)
+    if i in GRIP:                                         # hands and feet stay on the rungs, the body follows them
+        c, hands, feet, lead = gait(i, t, c, size, matrix(face, roll, 0)); g = glance(w); wob = .05 * lead
+        face += LOOK * TWIST * g; P["look"] = LOOK * 1.35 * g
+        R1 = matrix(face, roll + wob, 0); P["hands"], P["feet"] = [tuple((h - c) @ R1 / size) for h in hands], [tuple((h - c) @ R1 / size) for h in feet]
+    else:                                                 # sway around the point that carries the weight
+        if kind == "hang": wob = .085 * np.sin(w)
+        d_ = size * {"hang": .98, "sit": -.45, "ridge": -.45}.get(kind, -.92); c = c + V(d_ * np.sin(wob), d_ * (1 - np.cos(wob)), 0)
+    if i == GIANT: c = c - V(0, 1.75 * smooth(.25, .95, np.sin(6 * PI * t / DUR + 1.9)), 0)         # ducks behind the rail, pops up again
+    if grow < 1: size = size * grow; wob += .35 * (1 - age) * np.sin(age * 16)
+    Rm = matrix(face, roll + wob, 0); rad = 1.32 * size; q = EYE - c
+    b = RAY @ q; disc = b * b - (q @ q) + rad**2; idx = np.flatnonzero(disc > 0); s0 = -b[idx] - np.sqrt(disc[idx]); s1 = s0 + 2 * np.sqrt(disc[idx])
+    o, d = (q + RAY[idx] * s0[:, None]) @ Rm / size, RAY[idx] @ Rm; far = np.minimum(s1, dep[idx]) - s0; s = np.zeros(len(idx), np.float32); mat = np.zeros(len(idx), int); live = np.flatnonzero(far > 0)
+    for _ in range(60):
+        dist, m = sdf(o[live] + d[live] * s[live, None] / size, P); hit = dist < .004; mat[live[hit]] = m[hit]; s[live] += np.where(hit, 0, dist * size * .85); live = live[~hit & (s[live] < far[live])]
+        if not len(live): break
+    if i in CLIP: mat[(EYE + RAY[idx] * (s0 + s)[:, None])[:, 1] < CLIP[i]] = 0
+    k = np.flatnonzero(mat); L = LIGHT @ Rm
+    hp = STATIC["p"]; v = hp - c; al = v @ -LIGHT; near_ = np.flatnonzero((al > -.6) & (al < 3.2) & (((v + al[:, None] * LIGHT)**2).sum(-1) < rad**2))   # shadow dropped on the house
+    if len(near_):
+        hl = v[near_] @ Rm / size; st = np.full(len(near_), .05, np.float32); sh = np.ones(len(near_), np.float32)
+        for _ in range(14): dd = sdf(hl + L * st[:, None], P)[0]; sh = np.minimum(sh, np.clip(7 * dd / st + .1, 0, 1)); st += np.clip(dd, .05, .6)
+        shade_house[near_] *= .22 + .78 * sh
+    if not len(k): return
+    p = o[k] + d[k] * s[k, None] / size; M = mat[k]; N = np.zeros_like(p)
+    for a in range(3): e = np.zeros(3, np.float32); e[a] = .006; N[:, a] = sdf(p + e, P)[0] - sdf(p - e, P)[0]
+    N = norm(N); sh = np.ones(len(k), np.float32); st = np.full(len(k), .03, np.float32)
+    for _ in range(12): dd = sdf(p + N * .015 + L * st[:, None], P)[0]; sh = np.minimum(sh, np.clip(9 * dd / st, 0, 1)); st += np.clip(dd, .03, .2)
+    ao = np.clip(sdf(p + N * .10, P)[0] / .10, .25, 1); alb = np.stack([SALB[m] for m in M]); red = M == RED
+    seam = .5 + .5 * np.cos(np.arctan2(p[:, 0], p[:, 2]) * 8); alb[red] *= (.80 + .20 * seam[red]**.5)[:, None]          # sewn panels of the inflatable
+    dif = np.clip(N @ L, 0, 1) * sh; view = -(N * d[k]).sum(-1).clip(-1, 0); h = np.clip(N @ norm(L - d[k].mean(0)), 0, 1)
+    col = alb * (.20 * ao + .74 * dif)[:, None] * V(1.05, 1.0, 1.0) + alb * (.24 * view**2 * ao)[:, None] * V(1.25, .95, .75)   # lamp inside the balloon
+    warmth = np.clip(-(N @ Rm.T)[:, 1] * .5 + .5, 0, 1); col += alb * (warmth * .20)[:, None] * V(1.3, .72, .3) + (np.where(M == BLACK, .38, .16) * h**22 * sh)[:, None] + ((1 - view)**3 * .26)[:, None] * V(.45, .65, 1.1)
+    g = idx[k]; out[g] = col; dep[g] = s0[k] + s[k]; ids[g] = 100 + i
+
+def edges(c, thr):
+    p = np.pad(c, 1, mode="edge"); gx = p[:-2, 2:] + 2 * p[1:-1, 2:] + p[2:, 2:] - p[:-2, :-2] - 2 * p[1:-1, :-2] - p[2:, :-2]; gy = p[2:, :-2] + 2 * p[2:, 1:-1] + p[2:, 2:] - p[:-2, :-2] - 2 * p[:-2, 1:-1] - p[:-2, 2:]
+    return (np.hypot(gx / CW, gy / CH) > thr) & (c > .2) & (c < .97), np.round(np.arctan2(gy / CH, gx / CW) / (PI / 4)).astype(int) % 4
+_r = np.random.default_rng(12); FL = np.stack([_r.uniform(0, COLS, 420), _r.random(420), _r.choice([1, 1, 2, 3], 420), _r.uniform(0, 6.28, 420)], 1); ST = np.stack([_r.integers(0, COLS, 150), _r.integers(0, 100, 150), _r.uniform(0, 6.28, 150)], 1)
+
+def lamps(now):
+    """Windows switch on one after another with a short flicker."""
+    a = np.clip((now - WIN0 - np.array([2, 7, 1, 5, 6, 3, 4, 8, 0]) * .17) / .30, 0, 1); return a * (1 - .5 * (np.sin(a * 22) > .3) * (a < 1))
+def render(t):
+    building = t >= HOOK + WIPE; now = t if building else t + DUR; G = house(); tw = twinkle(t); n = GW * GH; seen = G["born"] < now; lamp, shine = lamps(now), smooth(BULB0, BULB0 + BULB_RUN, now)
+    fig, dep, ids = np.zeros((n, 3), np.float32), G["s"].copy(), np.zeros(n, int); sh = G["sh"].copy(); dep[G["on"][~seen]] = 1e6
+    for i in range(len(CAST)): render_santa(i, t, now, fig, dep, ids, sh)
+    warm = lamp @ G["warm"] + G["uplight"] * smooth(HOUSE1, WIN0 + .8, now)
+    N = G["N"]; col = G["alb"] * ((.23 + .10 * N[:, 1:2]) * V(.50, .76, 1.45) * np.where(np.abs(N[:, :1]) > .8, .55, 1) + (.62 * np.clip(N @ LIGHT, 0, 1) * sh)[:, None] * V(.78, .92, 1.18) + (1.0 * warm * (.45 + .55 * sh))[:, None] * V(1.35, .72, .28))
+    for j, c in enumerate(BULB_C): col += G["alb"] * (G["fairy"][j] * (.75 + .25 * np.sin(2 * PI * t / DUR * 20 + j * 2.4)) * .85 * shine)[:, None] * c
+    col += G["emit"] * np.where(G["pane"] >= 0, lamp[G["pane"]], 1)[:, None] + (np.exp(-np.maximum(now - G["born"], 0) * 7) * .75)[:, None] * V(.45, .75, 1.2)   # fresh glyphs arrive glowing
+    img = G["sky"].reshape(-1, 3).copy(); g = G["on"][seen]; img[g] = img[g] * (1 - G["fade"][seen]) + col[seen] * G["fade"][seen]
+    sil = (ids > 0).reshape(GH, GW); ring = sil.copy()                       # dark contour keeps each figure off the wall
+    for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (0, 2), (0, -2)): ring |= np.roll(sil, (dy, dx), (0, 1))
+    img[(ring & ~sil).reshape(-1)] *= .40; img[ids > 0] = fig[ids > 0]; img = img.reshape(GH, GW, 3); D = dep.reshape(GH, GW); bulb = np.zeros((ROWS, COLS), bool); bcol = np.zeros((ROWS, COLS, 3), np.float32)
+    bx, by, bs = project(BULBS)
+    for i, (x, y, s) in enumerate(zip(bx, by, bs)):
+        c, r = int(x // CW), int(y // CH)
+        if now < BULB0 + BULB_RUN * i / len(BULBS): break
+        if 0 <= c < COLS and 0 <= r < ROWS and s < D[r * SS:r * SS + SS, c * SS:c * SS + SS].max() + .25: bulb[r, c] = True; bcol[r, c] = BULB_C[i % 4] * (1.35 * tw[i])
+    cells = pool(img); cells[bulb] = bcol[bulb]; w = 2 * PI * t / DUR; yy, xx = np.mgrid[0:ROWS, 0:COLS]
+    cells *= (1 + .15 * (np.sin(w * 13 - (xx * .062 + yy * .105)) * .6 + np.sin(w * 8 + xx * .045 - yy * .07 + 1) * .4 + (HC - .5) * .5))[..., None]
+    cells[HC > (now - SKY0) / .5] = 0; lum = cells.max(-1); tone = np.clip(lum, 0, 1)**.66; gi = ORDER[np.clip((tone + BAYER) * len(RAMP), 0, len(RAMP) - 1).astype(int)]; gi[lum < .004] = 0
+    obj = pool(sil.astype(np.float32)[..., None])[..., 0]; e, sec = edges(obj, .25); gi = np.where(e, len(RAMP) + sec, gi); gi[bulb] = RAMP.index("@"); cells[bulb] *= 1.6
+    ink = cells / np.maximum(lum, 1e-3)[..., None] * np.clip(lum, 0, 1)[..., None]**.45; far = pool((D > 1e5).astype(np.float32)[..., None])[..., 0] > .9
+    for c, r, f in ST:
+        c, r = int(c), int(r); v = .55 + .45 * np.sin(w * 10 + f)
+        if far[r, c] and now > SKY0 + .5: gi[r, c] = RAMP.index("+" if v > .7 else "."); ink[r, c] = V(.85, .9, 1) * v
+    for x, y, s, f in FL:
+        c, r = int(x + 2 * np.sin(w * 3 + f)) % COLS, int(((y + 2 * s * t / DUR) % 1) * ROWS)
+        if now > SKY0 + .5 and obj[r, c] < .1 and not bulb[r, c]: gi[r, c] = RAMP.index(".+*"[int(s) - 1]); ink[r, c] = V(.88, .93, 1) * (.5 + .16 * s)
+    if not building and t > HOOK: gone = HC < (t - HOOK) / WIPE * 1.05; gi[gone] = 0; cells[gone] = 0; bcol[gone] = 0
+    mask = ATLAS[gi].transpose(0, 2, 1, 3).reshape(TOP, W); up = lambda x: np.repeat(np.repeat(x, CH, 0), CW, 1); out = V(.012, .014, .034) + up(cells) * .30 + mask[..., None] * up(np.clip(ink, 0, 1)) * .95
+    hot = np.clip(cells - .74, 0, 1)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1): hot += np.roll(bcol, (dy, dx), (0, 1)) * .55
+    hot = Image.fromarray((np.clip(hot, 0, 1) * 255).astype(np.uint8)).resize((W // 4, TOP // 4), Image.BILINEAR)
+    for rad, k in ((3, .55), (13, .55)): out += np.asarray(hot.filter(ImageFilter.GaussianBlur(rad)).resize((W, TOP), Image.BILINEAR), np.float32) / 255 * k
+    return Image.fromarray((np.clip(out, 0, 1) * 255).astype(np.uint8)), int(((lum > .15) & (gi > 0)).sum())
+
+# (text, typing starts, typing ends) - each line is typed just before its layer grows
+CODE = [("street = night(snow=True)", 1.30, 1.95), ("villa = build(floors=3, balconies=2)", 2.15, 3.75), ("ladder = lean(villa, rungs=15)", 4.00, 5.20), ("villa.windows.light()", 5.60, 6.40), (f"lights = string(villa, bulbs={len(BULBS)})", 7.20, 8.70),
+        (f"santas = [inflate(k) for k in range({len(CAST)})]", 9.20, 10.90), ("for s in santas: s.cling(villa)", 12.20, 13.80), ("while christmas: climb(santas)", 19.40, 21.00)]
+SF, CF = ImageFont.truetype(MONO, 21), ImageFont.truetype(MONO, 26)
+def frame(t):
+    top, n = render(t); img = Image.new("RGB", (W, H), (8, 9, 17)); img.paste(top, (0, 0)); d = ImageDraw.Draw(img); now = t if t >= HOOK else t + DUR
+    k = sum(inflate(i, now)[1] > .3 for i in range(len(CAST))); d.line([0, TOP, W, TOP], fill=(58, 60, 76), width=2); d.text((36, TOP + 22), "santa_villa.py", font=SF, fill=(226, 222, 212))
+    d.text((W - 36, TOP + 22), f"lit {n:>6,}   santas {k:>2}/{len(CAST)}   t {t:05.2f}", font=SF, fill=(255, 190, 100), anchor="ra"); cur = None
+    for i, (line, t0, t1) in enumerate(CODE):
+        if now < t0: break
+        m = int(len(line) * np.clip((now - t0) / (t1 - t0), 0, 1)); y, x, done = TOP + 82 + i * 47, 104, 0; d.text((36, y), str(312 + i), font=CF, fill=(84, 90, 112))
+        for tok in re.findall(r"\w+|\s+|[^\w\s]", line):
+            part = tok[:max(0, m - done)]; done += len(tok); c = (255, 128, 112) if tok in KEY | {"True"} else (255, 196, 104) if tok.isdigit() else (150, 205, 255) if line[done:done + 1] == "(" else (222, 226, 238) if tok.isalnum() else (150, 158, 180)
+            d.text((x, y), part, font=CF, fill=c); x += d.textlength(part, font=CF)
+        cur = (x + 3, y)
+    if cur and int(t * 2.4) % 2 == 0: d.rectangle([cur[0], cur[1] + 3, cur[0] + 14, cur[1] + 29], fill=(255, 190, 100))
+    return img
+def raw(f): return frame(f / FPS).tobytes()
+if __name__ == "__main__":
+    if sys.argv[1] == "still": frame(float(sys.argv[3])).save(sys.argv[2])
+    else:
+        house()                                            # computed once, shared with the workers
+        ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+              "-t", str(DUR), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-movflags", "+faststart", sys.argv[2]], stdin=subprocess.PIPE)
+        with mp.get_context("fork").Pool(4) as workers:
+            for i, b in enumerate(workers.imap(raw, range(int(FPS * DUR)), chunksize=2)):
+                ff.stdin.write(b)
+                if i % 150 == 0: print(i, flush=True)
+        ff.stdin.close(); sys.exit(ff.wait())

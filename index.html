@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Pixel weimake</title>
+<meta name="description" content="pixel.weimake：用程式把夜景算成字元。Night scenes computed as characters.">
+<meta property="og:title" content="pixel.weimake">
+<meta property="og:description" content="用程式把夜景算成字元。Night scenes computed as characters.">
+<meta property="og:image" content="https://pixelweimake.github.io/share.jpg">
+<meta property="og:url" content="https://pixelweimake.github.io/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-play" viewBox="0 0 20 20"><path d="M6 3.5v13l10.5-6.5z" fill="currentColor"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 20 20"><path d="M5 4h3.4v12H5zM11.6 4H15v12h-3.4z" fill="currentColor"/></symbol>
+  <symbol id="i-code" viewBox="0 0 20 20"><path d="m7 5-5 5 5 5m6-10 5 5-5 5"/></symbol>
+  <symbol id="i-reel" viewBox="0 0 20 20"><rect x="3" y="3" width="14" height="14" rx="4"/><circle cx="10" cy="10" r="3.2"/><path d="M14 6h.01"/></symbol>
+  <symbol id="i-down" viewBox="0 0 20 20"><path d="M10 3v10m-4.2-4L10 13.2 14.2 9M3.5 16.8h13"/></symbol>
+  <symbol id="i-back" viewBox="0 0 20 20"><path d="M8 3v5H3m9 9v-5h5"/></symbol>
+</svg>
+<div id="top">
+<div id="stage"><canvas id="field" role="img"></canvas></div>
+<section id="deck">
+  <p id="now" aria-hidden="true"></p>
+  <div class="time">
+    <button id="play" type="button"></button>
+    <div class="track"><input id="seek" type="range" min="0" step="0.01" value="0"></div>
+    <output id="clock"></output>
+    <button id="leave" type="button"><svg aria-hidden="true"><use href="#i-back"/></svg><span lang="zh-Hant">返回</span><span lang="en">Back</span></button>
+  </div>
+  <div id="acts"></div>
+</section>
+<main id="panel">
+  <header>
+    <h1>pixel.weimake</h1>
+    <a href="https://www.instagram.com/pixel.weimake/">Instagram</a>
+    <button id="lang" type="button"><span lang="zh-Hant">EN</span><span lang="en">中文</span></button>
+  </header>
+  <ul id="files"></ul>
+</main>
+</div>
+<section id="making">
+  <h2><span lang="zh-Hant">一個場景怎麼長出來</span><span lang="en">How a scene grows</span></h2>
+  <ol id="steps"></ol>
+</section>
+<dialog id="code" aria-labelledby="code-name">
+  <header><h2 id="code-name"></h2><button id="copy" type="button"></button><button id="save" type="button"><span lang="zh-Hant">下載</span><span lang="en">Download</span></button><button id="shut" type="button"><span lang="zh-Hant">關閉</span><span lang="en">Close</span></button></header>
+  <p id="code-note"></p>
+  <pre tabindex="0"></pre>
+</dialog>
+<script src="works.js"></script>
+<script src="field.js"></script>
+<script src="site.js"></script>
+</body>
+</html>

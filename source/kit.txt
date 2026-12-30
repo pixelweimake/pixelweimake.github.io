@@ -1,0 +1,323 @@
+# (c) 2026 pixel.weimake. You may download, run and study this program.
+# No commercial use. Do not republish it or its output as your own.
+"""Shared engine for new episodes: 3D shapes, ray marching, glyphs, code panel, output and preview.
+How to use it: README.md in this folder. Extracted from episodes/sleigh/make_sleigh_v3.py, which stays as it was."""
+import multiprocessing as mp, os, re, subprocess, sys
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+# ---------------------------------------------------------------- canvas and glyph grid
+W, H, TOP = 1080, 1920, 1440                  # frame size; the picture is the top 1440 px, the code panel sits below
+CW, CH, SS = 6, 9, 2                          # glyph cell in px, samples per cell side
+COLS, ROWS = W // CW, TOP // CH               # 180 x 160 glyphs
+GW, GH = COLS * SS, ROWS * SS                 # sample grid
+FPS, HOOK, WIPE = 60, .85, .45                # opening flash of the finished picture, then the wipe back to empty
+MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+RAMP, EDGE = " .`:-~+=*cvoxVXO&%W@#", "|/-\\"
+
+V = lambda *a: np.array(a, np.float32)
+norm = lambda v: v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+smooth = lambda a, b, x: (lambda k: k * k * (3 - 2 * k))(np.clip((x - a) / (b - a), 0, 1))
+PX, PY = np.meshgrid((np.arange(GW) + .5) * CW / SS, (np.arange(GH) + .5) * CH / SS)      # px position of every sample
+HC = np.random.default_rng(4).random((ROWS, COLS)).astype(np.float32)                    # one random number per glyph
+CELLHASH = np.repeat(np.repeat(HC, SS, 0), SS, 1)                                        # the same, per sample
+
+
+# ---------------------------------------------------------------- shapes: p is (..., 3), result is distance to the surface
+def capsule(p, a, b, r0, r1):
+    a, ab = V(*a), V(*b) - V(*a)
+    h = np.clip(((p - a) @ ab) / (ab @ ab), 0, 1)
+    return np.linalg.norm(p - a - h[..., None] * ab, axis=-1) - (r0 + (r1 - r0) * h)
+
+
+def chain(p, pts, rs):
+    """Capsules joined end to end."""
+    return np.minimum.reduce([capsule(p, pts[i], pts[i + 1], rs[i], rs[i + 1]) for i in range(len(pts) - 1)])
+
+
+def ellipsoid(p, c, r):
+    return (np.linalg.norm((p - V(*c)) / V(*r), axis=-1) - 1) * min(r)
+
+
+def box(p, c, s, rot=0., r=.012):
+    """Box with half sizes s, turned by rot in the xy plane, corners rounded by r."""
+    q = p - V(*c); co, si = np.cos(rot), np.sin(rot)
+    q = np.stack([q[..., 0] * co + q[..., 1] * si, -q[..., 0] * si + q[..., 1] * co, q[..., 2]], -1)
+    q = np.abs(q) - V(*s)
+    return np.linalg.norm(np.maximum(q, 0), axis=-1) + np.minimum(q.max(-1), 0) - r
+
+
+def smin(a, b, k):
+    """Blend two shapes over a distance k."""
+    h = np.clip(.5 + .5 * (b - a) / k, 0, 1)
+    return b + (a - b) * h - k * h * (1 - h)
+
+
+def polygon(x, y, pts):
+    """2D signed distance to a closed outline."""
+    d = np.full(x.shape, 1e9, np.float32); s = np.ones(x.shape, np.float32)
+    for i in range(len(pts)):
+        (ax, ay), (bx, by) = pts[i], pts[i - 1]
+        ex, ey, wx, wy = bx - ax, by - ay, x - ax, y - ay
+        h = np.clip((wx * ex + wy * ey) / (ex * ex + ey * ey), 0, 1)
+        d = np.minimum(d, (wx - ex * h) ** 2 + (wy - ey * h) ** 2)
+        c1, c2, c3 = y >= ay, y < by, ex * wy > ey * wx
+        s = np.where((c1 & c2 & c3) | (~c1 & ~c2 & ~c3), -s, s)
+    return s * np.sqrt(d)
+
+
+def curve(pts, n=5):
+    """Smooth 3D points through pts, for bent parts; feed the result to chain."""
+    P = np.array([pts[0], *pts, pts[-1]], np.float32); out = []
+    for i in range(1, len(P) - 2):
+        a, b, c, d = P[i - 1:i + 3]
+        for u in np.linspace(0, 1, n, endpoint=False):
+            out.append(.5 * (2 * b + (c - a) * u + (2*a - 5*b + 4*c - d) * u*u + (3*b - a - 3*c + d) * u**3))
+    return [tuple(map(float, q)) for q in out] + [tuple(map(float, P[-1]))]
+
+
+def union(parts):
+    """[(distance, material number), ...] -> (nearest distance, its material)."""
+    D = np.stack([d for d, _ in parts]); k = D.argmin(0)
+    M = np.stack([np.broadcast_to(m, D.shape[1:]) for _, m in parts])
+    return np.take_along_axis(D, k[None], 0)[0], np.take_along_axis(M, k[None], 0)[0]
+
+
+def near(p, c, rad, fn):
+    """Evaluate union(fn(p)) only close to its bounding sphere (centre c, radius rad). Use it for every detailed object."""
+    b = np.linalg.norm(p - V(*c), axis=-1) - rad; i = np.flatnonzero(b < .12)
+    d, m = np.maximum(b, .1), np.zeros(len(p), int)
+    if len(i): d[i], m[i] = union(fn(p[i]))
+    return d, m
+
+
+HASH = np.random.default_rng(3).random((256, 256)).astype(np.float32)
+def noise(x, y):
+    xi, yi = np.floor(x).astype(int), np.floor(y).astype(int); u, v = smooth(0, 1, x - xi), smooth(0, 1, y - yi)
+    g = lambda i, j: HASH[(yi + j) & 255, (xi + i) & 255]
+    return (g(0, 0) * (1 - u) + g(1, 0) * u) * (1 - v) + (g(0, 1) * (1 - u) + g(1, 1) * u) * v
+
+
+def fbm(x, y, o=5):
+    out = 0      # each octave is rotated so the noise lattice never lines up into seams
+    for i in range(o): out, x, y = out + noise(x, y) * .5**(i + 1), 1.62 * x - 1.18 * y + 17.3, 1.18 * x + 1.62 * y + 31.7
+    return out
+
+
+# ---------------------------------------------------------------- camera and light: scene(p) returns (distance, material), 0 = nothing
+class Camera:
+    """Parallel projection. center: px where pivot lands, scale: px per unit, angles in radians. +y is up, +z faces us."""
+    def __init__(self, center, scale, yaw=0., pitch=0., tilt=0., pivot=(0, 0, 0), start=3.2):
+        cy, sy, ct, st, cp, sp = np.cos(yaw), np.sin(yaw), np.cos(tilt), np.sin(tilt), np.cos(pitch), np.sin(pitch)
+        Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]); Rz = np.array([[ct, -st, 0], [st, ct, 0], [0, 0, 1]])
+        self.R = (np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]]) @ Rz @ Ry).astype(np.float32)
+        self.center, self.scale, self.pivot, self.start = center, scale, V(*pivot), start
+
+    def rays(self):
+        """Origin for every sample of the grid (flattened) and the shared direction."""
+        q = np.stack([(PX - self.center[0]) / self.scale, -(PY - self.center[1]) / self.scale, np.full(PX.shape, self.start)], -1)
+        return q.reshape(-1, 3).astype(np.float32) @ self.R + self.pivot, V(0, 0, -1) @ self.R
+
+    def view(self, x, y, z):
+        """A direction given in screen terms (right, up, towards us), e.g. for a light."""
+        return norm(V(x, y, z)) @ self.R
+
+    def project(self, m):
+        v = self.R @ (V(*m) - self.pivot)
+        return self.center[0] + v[0] * self.scale, self.center[1] - v[1] * self.scale
+
+
+def march(scene, o, d, far=6.6, steps=90, eps=.003, step=.8):
+    """Returns distance along each ray and the material it hit (0 = missed)."""
+    s = np.zeros(len(o), np.float32); mat = np.zeros(len(o), int); live = np.arange(len(o)); each = np.ndim(d) == 2
+    for _ in range(steps):
+        dist, m = scene(o[live] + (d[live] if each else d) * s[live, None]); hit = dist < eps
+        mat[live[hit]] = m[hit]; s[live] += np.where(hit, 0, dist * step); live = live[~hit & (s[live] < far)]
+        if not len(live): break
+    return s, mat
+
+
+def normals(scene, p, e=.006):
+    N = np.zeros_like(p)
+    for a in range(3):
+        q = np.zeros(3, np.float32); q[a] = e; N[:, a] = scene(p + q)[0] - scene(p - q)[0]
+    return norm(N)
+
+
+def shadow(scene, p, N, L, steps=16, hard=10, lo=.025, hi=.15):
+    """Soft shadow, 0 to 1. Raise hi or steps when shadows have to travel further."""
+    sh, st = np.ones(len(p), np.float32), np.full(len(p), .03, np.float32)
+    for _ in range(steps):
+        dd = scene(p + N * .012 + L * st[:, None])[0]; sh = np.minimum(sh, np.clip(hard * dd / st, 0, 1)); st += np.clip(dd, lo, hi)
+    return sh
+
+
+def ambient(scene, p, N, r=.09):
+    """Darkens creases and contacts."""
+    return np.clip(scene(p + N * r)[0] / r, .2, 1)
+
+
+# ---------------------------------------------------------------- backdrop
+def moon(center, r):
+    """Cratered full moon: colour, coverage and surrounding glow, each on the sample grid."""
+    dx, dy = (PX - center[0]) / r, (PY - center[1]) / r; rr = np.hypot(dx, dy)
+    glow = np.exp(-np.maximum(rr - 1, 0) * 3.4)[..., None] * V(.20, .165, .11) * .75
+    zz = np.sqrt(np.clip(1 - rr**2, 0, 1)); sx, sy = np.arctan2(dx, zz + .25) * 1.5, np.arctan2(dy, zz + .25) * 1.5
+    lum = .86 - .36 * smooth(.44, .60, fbm(sx * 1.7 + 5.3, sy * 1.7 + 2.1)) + .20 * (fbm(sx * 9, sy * 9) - .5)
+    g = np.random.default_rng(8)
+    for _ in range(34):
+        a, b = g.uniform(0, 2 * np.pi), np.sqrt(g.random()) * 1.25; cx, cy, cr = b * np.cos(a), b * np.sin(a), .03 + .10 * g.random()**2.5
+        d = np.hypot(sx - cx, sy - cy) / cr; side = ((sx - cx) + (sy - cy)) / cr
+        lum += (.13 * np.exp(-((d - 1) / .22)**2) * np.clip(-side, -1, 1) - .07 * (d < .9)) * (d < 1.6)
+    lum *= .60 + .40 * np.sqrt(zz)
+    return ((np.clip(lum, 0, 1)[..., None] * V(1.0, .90, .70) * .92).astype(np.float32), smooth(1.004, .994, rr)[..., None].astype(np.float32),
+            glow.astype(np.float32))
+
+
+def scatter(n, seed, rows=ROWS):
+    """Fixed random specks for stars() and snow()."""
+    g = np.random.default_rng(seed)
+    return np.stack([g.uniform(0, COLS, n), g.uniform(0, rows, n), g.uniform(.4, 1, n), g.uniform(0, 6.28, n), g.integers(1, 5, n)], 1)
+
+
+# ---------------------------------------------------------------- time and growth
+def clock(t, dur):
+    """(T, now, building). T loops, use it for all motion. now drives growth: 99 during the opening flash, so everything is built."""
+    building = t >= HOOK + WIPE
+    return (t if building else t + dur), (t if building else 99.), building
+
+
+def grow(now, start, dur, lo, hi):
+    """Bottom-up reveal between px heights hi (first) and lo (last): visibility and glow of the advancing edge."""
+    age = now - (start + np.clip((hi - PY) / (hi - lo), 0, 1) * dur + (CELLHASH - .5) * .22)
+    return (age > 0).astype(np.float32), (np.exp(-np.maximum(age, 0) * 6) * (age > 0)).astype(np.float32)
+
+
+# ---------------------------------------------------------------- glyphs
+def _atlas(chars):
+    font = ImageFont.truetype(MONO, round(CW * 1.66)); out = np.zeros((len(chars), CH, CW), np.float32)
+    for i, c in enumerate(chars):
+        im = Image.new("L", (CW, CH)); ImageDraw.Draw(im).text((CW / 2, CH / 2), c, font=font, fill=255, anchor="mm"); out[i] = np.asarray(im) / 255
+    return out
+ATLAS = _atlas(RAMP + EDGE); ORDER = np.argsort(ATLAS.mean((1, 2))[:len(RAMP)])
+BAYER = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]])[np.arange(ROWS)[:, None] % 4, np.arange(COLS) % 4] / 16 - .47) * .07
+
+
+def pool(a):
+    """Sample grid (GH, GW, n) -> glyph grid (ROWS, COLS, n)."""
+    return a.reshape(ROWS, SS, COLS, SS, -1).mean((1, 3))
+
+
+def flow(T, dur, a=8, b=5):
+    """Two crossing light waves, about -1 to 1. a and b are whole cycles per clip, so it loops; keep a / dur near .5."""
+    yy, xx = np.mgrid[0:ROWS, 0:COLS]; w = 2 * np.pi * T / dur
+    return np.sin(w * a - (xx * .062 + yy * .105)) * .6 + np.sin(w * b + xx * .045 - yy * .07 + 1) * .4 + (HC - .5) * .5
+
+
+def edges(cover, thr=.25, lo=.22):
+    """Where an outline glyph belongs, and which of EDGE follows its direction."""
+    p = np.pad(cover, 1, mode="edge")
+    gx = p[:-2, 2:] + 2 * p[1:-1, 2:] + p[2:, 2:] - p[:-2, :-2] - 2 * p[1:-1, :-2] - p[2:, :-2]
+    gy = p[2:, :-2] + 2 * p[2:, 1:-1] + p[2:, 2:] - p[:-2, :-2] - 2 * p[:-2, 1:-1] - p[:-2, 2:]
+    return (np.hypot(gx / CW, gy / CH) > thr) & (cover > lo) & (cover < .97), np.round(np.arctan2(gy / CH, gx / CW) / (np.pi / 4)).astype(int) % 4
+
+
+def glyphs(cells, *covers, ink=.42):
+    """Colours per glyph -> (glyph numbers, ink colours, brightness). Each cover (ROWS, COLS) is outlined."""
+    lum = cells.max(-1); tone = np.clip(lum, 0, 1)**.62
+    gi = ORDER[np.clip((tone + BAYER) * len(RAMP), 0, len(RAMP) - 1).astype(int)]; gi[lum < .004] = 0
+    for c in covers: on, k = edges(c); gi = np.where(on, len(RAMP) + k, gi)
+    return gi, cells / np.maximum(lum, 1e-3)[..., None] * np.clip(lum, 0, 1)[..., None]**ink, lum
+
+
+def stars(gi, ink, lum, specks, T, dur, on=1.):
+    """Twinkling stars wherever the picture is dark. Changes gi and ink."""
+    x, y, b, f, n = specks.T; x, y = x.astype(int), y.astype(int)
+    tw = b * (.55 + .45 * np.sin(2 * np.pi * T / dur * n * 3 + f)) * on; ok = (lum[y, x] < .12) & (tw > .15)
+    gi[y[ok], x[ok]] = np.where(tw[ok] > .7, RAMP.index("+"), RAMP.index(".")); ink[y[ok], x[ok]] = V(.85, .9, 1) * tw[ok, None]
+
+
+def snow(gi, ink, lum, cover, specks, T, dur, speed=2):
+    """Falling snow in front of everything except the main subject (cover). speed: screens per clip for the slowest flakes.
+    Over bright ground a flake needs a heavy glyph, a thin one reads as a hole."""
+    x, y, _, f, n = specks.T; n = np.minimum(n, 3).astype(int)
+    c = (x + 2 * np.sin(2 * np.pi * T / dur * 3 + f)).astype(int) % COLS; r = ((y / ROWS + n * speed * T / dur) % 1 * ROWS).astype(int); ok = cover[r, c] < .1
+    r, c, n = r[ok], c[ok], n[ok]; bright = lum[r, c] > .35
+    gi[r, c] = np.where(bright, RAMP.index("@"), np.array([0, RAMP.index("."), RAMP.index("+"), RAMP.index("*")])[n])
+    ink[r, c] = V(.88, .93, 1) * np.where(bright, 1, .35 + .2 * n)[:, None]
+
+
+def paint(gi, ink, cells, t, paper=(.012, .018, .045), bloom=((4, .30), (14, .34)), hot=.62):
+    """Draw the glyphs, wipe the opening flash away, add a small glow to cells brighter than hot. Float image (TOP, W, 3)."""
+    if HOOK < t < HOOK + WIPE: gone = HC < (t - HOOK) / WIPE * 1.05; gi = np.where(gone, 0, gi); cells = np.where(gone[..., None], 0, cells)
+    up = lambda x: np.repeat(np.repeat(x, CH, 0), CW, 1); mask = ATLAS[gi].transpose(0, 2, 1, 3).reshape(TOP, W)
+    img = V(*paper) + up(cells) * .30 + mask[..., None] * up(np.clip(ink, 0, 1)) * .95
+    h = Image.fromarray((np.clip(cells - hot, 0, 1) * 255).astype(np.uint8)).resize((W // 4, TOP // 4), Image.BILINEAR)
+    for rad, g in bloom: img += np.asarray(h.filter(ImageFilter.GaussianBlur(rad)).resize((W, TOP), Image.BILINEAR), np.float32) / 255 * g
+    return img
+
+
+# ---------------------------------------------------------------- code panel, output, preview
+class Show:
+    """One episode. render(t) returns (image from paint, HUD text). code: [(line, typing starts, typing ends), ...], at most 8 lines.
+    prepare() runs once before rendering starts; put whatever does not change over time there."""
+    def __init__(self, name, dur, code, render, prepare=None, line0=1, keys=("for", "in", "while"), accent=(255, 190, 100), rule=(58, 60, 76), back=(7, 9, 17)):
+        self.name, self.dur, self.code, self.render, self.prepare, self.line0 = name, dur, code, render, prepare, line0
+        self.keys, self.accent, self.rule, self.back = set(keys), accent, rule, back
+        self.small, self.big = ImageFont.truetype(MONO, 21), ImageFont.truetype(MONO, 26)
+
+    def frame(self, t):
+        top, hud = self.render(t); img = Image.new("RGB", (W, H), self.back); d = ImageDraw.Draw(img); cur = None
+        img.paste(Image.fromarray((np.clip(top, 0, 1) * 255).astype(np.uint8)), (0, 0))
+        d.line([0, TOP, W, TOP], fill=self.rule, width=2); d.text((36, TOP + 22), self.name, font=self.small, fill=(226, 222, 212))
+        d.text((W - 36, TOP + 22), f"{hud}   t {t:05.2f}", font=self.small, fill=self.accent, anchor="ra")
+        for i, (line, t0, t1) in enumerate(self.code):
+            if HOOK < t < max(t0, HOOK + .1): break
+            m = len(line) if t <= HOOK else int(len(line) * np.clip((t - t0) / (t1 - t0), 0, 1)); y, x, done = TOP + 82 + i * 47, 104, 0
+            d.text((36, y), str(self.line0 + i), font=self.big, fill=(84, 90, 112))
+            for tok in re.findall(r"\w+|\s+|[^\w\s]", line):
+                s = tok[:max(0, m - done)]; done += len(tok)
+                c = ((255, 128, 112) if tok in self.keys else (255, 196, 104) if tok.isdigit() else (150, 205, 255) if line[done:done + 1] == "("
+                     else (222, 226, 238) if tok.isalnum() else (150, 158, 180))
+                d.text((x, y), s, font=self.big, fill=c); x += d.textlength(s, font=self.big)
+            cur = (x + 3, y)
+        if cur and int(t * 2.4) % 2 == 0: d.rectangle([cur[0], cur[1] + 3, cur[0] + 14, cur[1] + 29], fill=self.accent)
+        return img
+
+    def _raw(self, t): return self.frame(t).tobytes()
+
+    def video(self, out, fps=FPS):
+        """Render the whole clip. Yields (frame number, raw bytes) so the preview can look at the frames on the way."""
+        n = round(fps * self.dur)
+        ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
+              "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", str(self.dur), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
+              "-c:a", "aac", "-shortest", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
+        with mp.get_context("fork").Pool(os.cpu_count()) as workers:
+            for i, b in enumerate(workers.imap(self._raw, (i / fps for i in range(n)), chunksize=2)):
+                ff.stdin.write(b)
+                if i % 150 == 0: print(f"{i}/{n}", flush=True)
+                yield i, b
+        ff.stdin.close()
+        if ff.wait(): raise SystemExit(f"ffmpeg failed: {out}")
+
+    def preview(self, out, fps=12):
+        """OUT.mp4 at 12 fps plus OUT.jpg: 12 frames spread over the clip. Also prints how well the end meets the start."""
+        n = round(fps * self.dur); pick = {round(k * n / 12): k for k in range(12)}; tw, th = 270, 480
+        sheet = Image.new("RGB", (tw * 6, th * 2)); gray = lambda b: np.asarray(Image.frombytes("RGB", (W, H), b).crop((0, 0, W, TOP)).convert("L").resize((tw, 360)), np.float32)
+        first = last = None; moves = []
+        for i, b in self.video(out + ".mp4", fps):
+            g = gray(b); first = g if first is None else first
+            if i > n * .8: moves.append(np.abs(g - last).mean())
+            last = g
+            if i in pick: sheet.paste(Image.frombytes("RGB", (W, H), b).resize((tw, th)), (pick[i] % 6 * tw, pick[i] // 6 * th))
+        sheet.save(out + ".jpg", quality=90)
+        print(f"loop seam {np.abs(first - last).mean():.2f}, normal change between frames {np.mean(moves):.2f} (the seam should be about the same)")
+
+    def main(self):
+        if len(sys.argv) < 3 or sys.argv[1] not in ("still", "preview", "video"):
+            raise SystemExit(f"usage: {sys.argv[0]} still OUT.png T | preview OUT | video OUT.mp4")
+        if self.prepare: self.prepare()
+        if sys.argv[1] == "still": self.frame(float(sys.argv[3])).save(sys.argv[2])
+        elif sys.argv[1] == "preview": self.preview(sys.argv[2])
+        else:
+            for _ in self.video(sys.argv[2]): pass

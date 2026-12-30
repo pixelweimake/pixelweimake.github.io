@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+# (c) 2026 pixel.weimake. You may download, run and study this program.
+# No commercial use. Do not republish it or its output as your own.
+"""sleigh.py - three reindeer and a sleigh crossing a full moon, in coloured glyphs.
+Original 3D shapes (signed distance fields), no image or model assets.
+Usage: make_sleigh_v3.py still OUT.png T | video OUT.mp4"""
+import multiprocessing as mp, subprocess
+import re, sys
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+W, H, TOP = 1080, 1920, 1440
+CW, CH, SS = 6, 9, 2
+FPS, DUR, STRIDES = 60, 15.0, 16
+COLS, ROWS = W // CW, TOP // CH
+GW, GH = COLS * SS, ROWS * SS
+MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+RAMP = " .`:-~+=*cvoxVXO&%W@#"
+EDGE = "|/-\\"
+FUR, MANE, ANTLER, HOOF, STRAP, HULL, GOLD, SACK, GIFT, LAMP, NOSE, EYE = range(1, 13)
+V = lambda *a: np.array(a, np.float32)
+norm = lambda v: v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-9)
+smooth = lambda a, b, x: (lambda k: k * k * (3 - 2 * k))(np.clip((x - a) / (b - a), 0, 1))
+
+def capsule(p, a, b, r0, r1):
+    a, ab = V(*a), V(*b) - V(*a)
+    h = np.clip(((p - a) @ ab) / (ab @ ab), 0, 1)
+    return np.linalg.norm(p - a - h[..., None] * ab, axis=-1) - (r0 + (r1 - r0) * h)
+def chain(p, pts, rs):
+    return np.minimum.reduce([capsule(p, pts[i], pts[i + 1], rs[i], rs[i + 1]) for i in range(len(pts) - 1)])
+def ellipsoid(p, c, r):
+    q = (p - V(*c)) / V(*r); k = np.linalg.norm(q, axis=-1)
+    return (k - 1) * min(r)
+def smin(a, b, k):
+    h = np.clip(.5 + .5 * (b - a) / k, 0, 1)
+    return b + (a - b) * h - k * h * (1 - h)
+def box(p, c, s, rot=0., r=.012):
+    q = p - V(*c); co, si = np.cos(rot), np.sin(rot)
+    q = np.stack([q[..., 0] * co + q[..., 1] * si, -q[..., 0] * si + q[..., 1] * co, q[..., 2]], -1)
+    q = np.abs(q) - V(*s)
+    return np.linalg.norm(np.maximum(q, 0), axis=-1) + np.minimum(q.max(-1), 0) - r
+def polygon(x, y, pts):
+    d = np.full(x.shape, 1e9, np.float32); s = np.ones(x.shape, np.float32)
+    n = len(pts)
+    for i in range(n):
+        (ax, ay), (bx, by) = pts[i], pts[i - 1]
+        ex, ey, wx, wy = bx - ax, by - ay, x - ax, y - ay
+        h = np.clip((wx * ex + wy * ey) / (ex * ex + ey * ey), 0, 1)
+        d = np.minimum(d, (wx - ex * h) ** 2 + (wy - ey * h) ** 2)
+        c1, c2, c3 = y >= ay, y < by, ex * wy > ey * wx
+        s = np.where((c1 & c2 & c3) | (~c1 & ~c2 & ~c3), -s, s)
+    return s * np.sqrt(d)
+
+def curve(pts, n=5):
+    """Catmull-Rom samples so runners, antlers and hull read as bent wood, not sticks."""
+    P = np.array([pts[0], *pts, pts[-1]], np.float32); out = []
+    for i in range(1, len(P) - 2):
+        for u in np.linspace(0, 1, n, endpoint=False):
+            a, b, c, d = P[i - 1:i + 3]
+            out.append(.5 * (2 * b + (c - a) * u + (2*a - 5*b + 4*c - d) * u*u + (3*b - a - 3*c + d) * u**3))
+    return [tuple(map(float, q)) for q in out] + [tuple(map(float, P[-1]))]
+
+def limb(root, bones, gathered, extended, k):
+    """Joint positions; angles in radians, pi = straight down, smaller = forward."""
+    pts = [root]
+    for n, g, e in zip(bones, gathered, extended):
+        a = g + (e - g) * k; pts.append((pts[-1][0] + n * np.sin(a), pts[-1][1] + n * np.cos(a)))
+    return pts
+def deer(p, ph):
+    torso = smin(ellipsoid(p, (.32, -.03, 0), (.29, .245, .17)), ellipsoid(p, (-.34, .02, 0), (.26, .205, .16)), .12)
+    torso = smin(torso, capsule(p, (.3, .0, 0), (-.32, .03, 0), .195, .175), .06)
+    torso = smin(torso, ellipsoid(p, (.38, .13, 0), (.17, .11, .085)), .08)          # withers
+    neck = chain(p, [(.46, .06, 0), (.66, .19, 0), (.80, .335, 0)], [.165, .125, .092])
+    body = smin(torso, neck, .09)
+    head = smin(capsule(p, (.82, .365, 0), (.95, .32, 0), .094, .072), capsule(p, (.95, .32, 0), (1.14, .225, 0), .064, .050), .04)
+    body = smin(body, head, .05)
+    legs, hoof, ant = [], [], []
+    for z, lag in ((.085, 0.), (-.085, .75)):
+        f, h = .5 + .5 * np.sin(ph - lag), .5 + .5 * np.sin(ph - lag + 2.7)
+        sh = limb((.40, -.10), (.27, .22, .17), (2.75, 4.05, 4.55), (2.30, 2.20, 2.35), f)
+        hp = limb((-.40, -.02), (.25, .26, .25), (2.55, 3.75, 2.75), (3.45, 4.30, 4.00), h)
+        for L, rs in ((sh, [.095, .060, .040, .036]), (hp, [.125, .078, .044, .037])):
+            q = [(x, y, z) for x, y in L]; legs.append(chain(p, q, rs))
+            d = norm(V(*q[3]) - V(*q[2])); e = V(*q[3]) + d * .065
+            hoof.append(capsule(p, q[3], tuple(e), .030, .036))
+    for l in legs: body = smin(body, l, .055)
+    ears = [capsule(p, (.79, .42, z * .055), (.68, .47, z * .19), .042, .012) for z in (-1, 1)]
+    body = np.minimum(body, np.minimum(*ears))
+    for z in (-1, 1):
+        beam = curve([(.80, .425, z*.035), (.67, .56, z*.09), (.53, .76, z*.14), (.56, .98, z*.15), (.72, 1.16, z*.12)], 4)
+        ant.append(chain(p, beam, np.linspace(.042, .026, len(beam))))
+        for a, b, c in [((.79, .45, .04), (.94, .53, .05), (1.05, .66, .04)), ((.57, .68, .12), (.72, .77, .12), (.80, .91, .11)),
+                        ((.545, .92, .145), (.42, 1.00, .15), (.35, 1.13, .15))]:
+            t = [(q[0], q[1], q[2] * z) for q in (a, b, c)]
+            ant.append(chain(p, t, [.032, .027, .018]))
+    mane = smin(chain(p, [(.76, .22, 0), (.66, .06, 0), (.55, -.10, 0)], [.070, .120, .125]), capsule(p, (.55, -.1, 0), (.42, -.2, 0), .11, .07), .05)
+    tail = capsule(p, (-.555, .10, 0), (-.645, .13, 0), .042, .020)
+    eye = np.minimum(*[np.linalg.norm(p - V(.90, .385, z * .078), axis=-1) - .022 for z in (-1, 1)])
+    # leather harness hugs the body surface
+    girth = np.maximum(torso - .012, np.abs(p[..., 0] - .13) - .034)
+    breast = np.maximum.reduce([body - .012, np.abs((p[..., 0] - .50) * .72 + (p[..., 1] - .03) * .70) - .024, np.abs(p[..., 0] - .5) - .19])
+    breast = np.maximum(breast, -.17 - p[..., 1])
+    return [(body, FUR), (np.minimum(mane, tail), MANE), (np.minimum.reduce(ant), ANTLER), (np.minimum.reduce(hoof), HOOF),
+            (np.minimum.reduce([girth, breast]), STRAP), (eye, EYE)]
+
+HULLP = [q[:2] for q in curve([(.50, .30, 0), (.57, .16, 0), (.50, -.06, 0), (.28, -.17, 0), (-.30, -.17, 0), (-.52, -.05, 0), (-.62, .22, 0), (-.72, .46, 0),
+                               (-.63, .50, 0), (-.50, .26, 0), (-.36, .12, 0), (.14, .06, 0), (.34, .12, 0), (.43, .30, 0)], 3)]
+def sleigh(p):
+    q = p
+    d2 = polygon(q[..., 0], q[..., 1], HULLP)
+    wide = .235 + .05 * np.clip(q[..., 1] + .1, 0, .5)
+    e = np.stack([d2, np.abs(q[..., 2]) - wide], -1)
+    hull = np.minimum(e.max(-1), 0) + np.linalg.norm(np.maximum(e, 0), axis=-1) - .012
+    trim = np.maximum(np.abs(d2 + .004) - .017, np.abs(np.abs(q[..., 2]) - wide) - .024)
+    az = q.copy(); az[..., 2] = np.abs(az[..., 2])
+    runner = curve([(-.66, -.37, .2), (-.2, -.385, .2), (.40, -.37, .2), (.66, -.28, .2), (.77, -.10, .2), (.70, .03, .2), (.62, -.03, .2)], 3)
+    metal = [chain(az, runner, [.021] * len(runner)), trim]
+    metal += [chain(az, [(x, -.15, .19), (x + b, -.27, .205), (x, -.375, .2)], [.017] * 3) for x, b in ((-.38, -.05), (0, .04), (.33, .05))]
+    metal.append(np.minimum(capsule(p, (.50, .28, .20), (.60, .46, .20), .013, .010), capsule(p, (.60, .46, .20), (.67, .43, .20), .010, .010)))
+    fold = .012 * np.sin(np.arctan2(p[..., 2], p[..., 0] + .20) * 9 + p[..., 1] * 5)
+    sack = smin(ellipsoid(p, (-.22, .25, 0), (.29, .25, .21)), ellipsoid(p, (-.27, .47, .0), (.13, .13, .11)), .13) + fold
+    sack = smin(sack, ellipsoid(p, (-.29, .63, 0), (.10, .05, .09)), .03)
+    tie = np.maximum(np.hypot(p[..., 0] + .28, p[..., 2]) - .115, np.abs(p[..., 1] - .565) - .018)
+    gifts = np.minimum.reduce([box(p, (.12, .17, .06), (.095, .095, .10), .12), box(p, (.245, .15, -.08), (.075, .11, .08), -.15), box(p, (.07, .325, -.02), (.075, .055, .075), -.2)])
+    lamp = np.linalg.norm((p - V(.67, .365, .20)) * V(1.15, .85, 1.15), axis=-1) - .040
+    return [(hull, HULL), (np.minimum.reduce(metal + [tie]), GOLD), (sack, SACK), (gifts, GIFT), (lamp, LAMP)]
+
+# three deer in single file on a climbing arc, so every silhouette stays separate
+# three deer in single file on a climbing arc; everything bobs with its own lag
+HERD0 = [(.00, .00, .03, 0.0), (2.02, .12, .09, 2.2), (4.04, .36, .15, 4.3)]
+HERD, SLED = [], [0, 0, 0]
+def pose(T):
+    ph = 2 * np.pi * STRIDES * T / DUR
+    HERD[:] = [(x, y + .055 * np.sin(ph + f), a + .045 * np.cos(ph + f), ph + f) for x, y, a, f in HERD0]
+    SLED[:] = (-1.80, -.06 + .040 * np.sin(ph - 1.3), .02 + .035 * np.cos(ph - 1.3))
+def local(p, x, y, a):
+    q = p - V(x, y, 0); c, s_ = np.cos(a), np.sin(a)
+    return np.stack([q[..., 0] * c + q[..., 1] * s_, -q[..., 0] * s_ + q[..., 1] * c, q[..., 2]], -1)
+def world(m, x, y, a): c, s_ = np.cos(a), np.sin(a); return V(m[0] * c - m[1] * s_ + x, m[0] * s_ + m[1] * c + y, m[2])
+def near(p, c, rad, fn):
+    """Evaluate a part only close to its bounding sphere; elsewhere the sphere distance is enough."""
+    b = np.linalg.norm(p - V(*c), axis=-1) - rad; i = np.flatnonzero(b < .12)
+    d, m = np.maximum(b, .1), np.zeros(len(p), int)
+    if len(i):
+        parts = fn(p[i]); D = np.stack([x for x, _ in parts]); k = D.argmin(0)
+        d[i] = np.take_along_axis(D, k[None], 0)[0]; m[i] = np.array([x for _, x in parts])[k]
+    return d, m
+def scene(p, owner=False):
+    out = [near(local(p, *SLED), (0, .12, 0), .95, sleigh)]
+    for x, y, a, f in HERD: out.append(near(local(p, x, y, a), (.05, .28, 0), 1.24, lambda q, f=f: deer(q, f)))
+    pts = [tuple(world((.60, -.05, .17), *SLED))] + [tuple(world((u, .02, .19), *h[:3])) for h in HERD for u in (-.35, .45)]
+    out.append((chain(p, pts, [.016] * len(pts)), np.full(len(p), STRAP)))
+    D = np.stack([d for d, _ in out]); k = D.argmin(0)
+    res = np.take_along_axis(D, k[None], 0)[0], np.take_along_axis(np.stack([m for _, m in out]), k[None], 0)[0]
+    return (*res, k) if owner else res
+
+HASH = np.random.default_rng(3).random((256, 256)).astype(np.float32)
+def noise(x, y):
+    xi, yi = np.floor(x).astype(int), np.floor(y).astype(int); u, v = smooth(0, 1, x - xi), smooth(0, 1, y - yi)
+    g = lambda i, j: HASH[(yi + j) & 255, (xi + i) & 255]
+    return (g(0, 0) * (1 - u) + g(1, 0) * u) * (1 - v) + (g(0, 1) * (1 - u) + g(1, 1) * u) * v
+def fbm(x, y, o=5):
+    out = 0      # each octave is rotated so the noise lattice never lines up into seams
+    for i in range(o): out, x, y = out + noise(x, y) * .5**(i + 1), 1.62 * x - 1.18 * y + 17.3, 1.18 * x + 1.62 * y + 31.7
+    return out
+
+PX, PY = np.meshgrid((np.arange(GW) + .5) * CW / SS, (np.arange(GH) + .5) * CH / SS)
+MOON = (560., 560., 415.)
+def sky_and_moon():
+    v = (PY / TOP)[..., None]
+    sky = V(.012, .020, .060) * (1 - v) + V(.035, .085, .170) * v
+    mx, my, mr = MOON; dx, dy = (PX - mx) / mr, (PY - my) / mr; rr = np.hypot(dx, dy)
+    glow = np.exp(-np.maximum(rr - 1, 0) * 3.4)[..., None]
+    glow = glow * V(.20, .165, .11) * .75
+    # moon: maria, craters with lit rims, limb darkening
+    zz = np.sqrt(np.clip(1 - rr**2, 0, 1)); sx, sy = np.arctan2(dx, zz + .25) * 1.5, np.arctan2(dy, zz + .25) * 1.5
+    maria = smooth(.44, .60, fbm(sx * 1.7 + 5.3, sy * 1.7 + 2.1))
+    lum = .86 - .36 * maria + .20 * (fbm(sx * 9, sy * 9) - .5)
+    r = np.random.default_rng(8)
+    for _ in range(34):
+        a, b = r.uniform(0, 2 * np.pi), np.sqrt(r.random()) * 1.25; cx, cy, cr = b * np.cos(a), b * np.sin(a), .03 + .10 * r.random()**2.5
+        d = np.hypot(sx - cx, sy - cy) / cr; side = ((sx - cx) + (sy - cy)) / cr
+        lum += (.13 * np.exp(-((d - 1) / .22)**2) * np.clip(-side, -1, 1) - .07 * (d < .9)) * (d < 1.6)
+    lum *= .60 + .40 * np.sqrt(zz)
+    disc = smooth(1.004, .994, rr)[..., None]
+    moon = np.clip(lum, 0, 1)[..., None] * V(1.0, .90, .70) * .92
+    return sky.astype(np.float32), glow.astype(np.float32), moon.astype(np.float32), disc.astype(np.float32)
+
+# parallax layers: (scroll speed px/s, screen offset so the layout peaks around t = 11 s)
+SPEED = {"far": 5., "near": 10., "village": 18., "front": 27.}
+WIDE = int((W + 27 * 34) * SS / CW)
+WX, WY = np.meshgrid((np.arange(WIDE) + .5) * CW / SS, (np.arange(GH) + .5) * CH / SS)
+def layers():
+    out = {}; r = np.random.default_rng(21)
+    def new(): return np.zeros((GH, WIDE, 3), np.float32), np.zeros((GH, WIDE), np.float32), np.zeros((GH, WIDE, 3), np.float32)
+    for name, (base, amp, f, col, lit, seed) in zip(("far", "near"), [(1075, 150, 260, V(.040, .085, .150), V(.30, .40, .53), 4), (1165, 95, 340, V(.030, .080, .125), V(.22, .34, .46), 9)]):
+        c, a, e = new(); x = WX - SPEED[name] * 11
+        h = base - amp * (fbm(x / f + seed + 9, x * 0 + seed, 5) - .35) * 1.7; dep = WY - h
+        snow = smooth(.44, .60, fbm(x / 52 + dep / 95 + 40, dep / 60 + seed + 40, 4)) * np.exp(-np.maximum(dep, 0) / 105)
+        c[:] = col * (1 + dep / 420)[..., None] + lit * snow[..., None]; a[:] = smooth(-3, 3, dep); out[name] = [c, a, e]
+    def pine(L, x, base, h):
+        c, a, _ = L; k = (base - WY) / h; tier = (k * 6.5) % 1
+        w = h * .27 * np.clip(1 - k, 0, 1)**.85 * (.62 + .50 * (1 - tier)) * (.88 + .24 * noise(WX / 5, WY / 5))
+        m = (k > 0) & (k < 1) & (np.abs(WX - x) < w); cap = smooth(.52, .95, 1 - tier) * smooth(.15, -.75, (WX - x) / np.maximum(w, 1))
+        c[m] = (V(.012, .050, .062) + V(.30, .42, .50) * cap[..., None] * .8)[m]; a[m] = 1
+    def house(L, x, base, w, h, roof):
+        c, a, e = L; d, u = WX - x, base - WY; q = (np.abs(d) < w) & (u > 0) & (u < h); c[q] = V(.115, .070, .062); a[q] = 1
+        rf = u - h; m = (rf > 0) & (np.abs(d) < (w + 12) * (1 - rf / roof)) & (rf < roof); edge = (w + 12) * (1 - rf / roof) - np.abs(d)
+        c[m] = np.where((edge < 17)[..., None], V(.74, .82, .92), V(.30, .40, .52))[m]; a[m] = 1
+        ch = (np.abs(d - w * .55) < 8) & (rf > 0) & (rf < roof * .95); c[ch] = V(.16, .09, .08); a[ch] = 1
+        for wx in (-.5, .5): e[(np.abs(d - wx * w) < w * .19) & (np.abs(u - h * .55) < h * .24)] = V(.95, .66, .24)
+        spill = np.exp(-((d / (w * 1.5))**2 + ((WY - base - 12) / 26)**2)) * (WY > base); e += V(.62, .33, .10) * spill[..., None] * .75
+    L = new(); x0 = SPEED["village"] * 11
+    field = 1235 - 38 * (fbm(WX / 420 + 2, WX * 0 + 6, 3) - .4); dep = WY - field; drift = fbm(WX / 210, dep / 26 + 40, 4)
+    L[0][:] = (V(.085, .165, .285) + V(.20, .25, .29) * smooth(.40, .66, drift)[..., None]) * np.clip(1.1 - dep / 200 * .45, .3, 1.1)[..., None]; L[1][:] = smooth(-3, 3, dep)
+    for x in np.sort(r.uniform(-20, WIDE * CW / SS, 52)):
+        if not 290 + x0 < x < 810 + x0: pine(L, x, 1262 + r.uniform(-16, 12), r.uniform(80, 165))
+    for x, b, w, h, rf in [(395, 1268, 44, 44, 46), (690, 1264, 40, 42, 42), (535, 1290, 58, 56, 58)]: house(L, x + x0, b, w, h, rf)
+    out["village"] = list(L); L = new(); x0 = SPEED["front"] * 11
+    for x, b, h in [(-250, 1398, 300), (-140, 1370, 190), (70, 1400, 330), (178, 1372, 215), (292, 1350, 125), (822, 1352, 140), (915, 1375, 225), (1022, 1405, 350), (1150, 1378, 230), (1260, 1402, 330)]: pine(L, x + x0, b, h)
+    out["front"] = list(L); return out
+def scrolled(L, px):
+    """Window of a wide layer at a sub-sample offset, so slow drift does not judder."""
+    o = px * SS / CW; i = int(o); f = np.float32(o - i); return [x[:, i:i + GW] * (1 - f) + x[:, i + 1:i + 1 + GW] * f for x in L]
+
+SCALE, CENTER, YAW, TILT, PITCH = 134., (545., 590.), -.20, .22, .10
+CENTER0 = CENTER
+def basis():
+    cy, sy, ct, st, cp, sp = np.cos(YAW), np.sin(YAW), np.cos(TILT), np.sin(TILT), np.cos(PITCH), np.sin(PITCH)
+    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]); Rz = np.array([[ct, -st, 0], [st, ct, 0], [0, 0, 1]]); Rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
+    return (Rx @ Rz @ Ry).astype(np.float32)          # model -> view
+R = basis(); PIV = V(1.36, .20, 0)
+ALB = {FUR: V(.37, .205, .12), MANE: V(.86, .76, .62), ANTLER: V(.34, .19, .10), HOOF: V(.13, .095, .085), STRAP: V(.66, .09, .08), HULL: V(.70, .055, .075),
+       GOLD: V(1.0, .67, .24), SACK: V(.46, .30, .17), GIFT: V(.10, .36, .33), LAMP: V(1, .8, .4), NOSE: V(1, .15, .1), EYE: V(.02, .02, .02)}
+
+def team(t, T, building, lamp_on):
+    global CENTER
+    CENTER = (CENTER0[0] + 12 * np.sin(2 * np.pi * T / DUR), CENTER0[1] + 9 * np.sin(4 * np.pi * T / DUR)); pose(T)
+    q = np.stack([(PX - CENTER[0]) / SCALE, -(PY - CENTER[1]) / SCALE, np.full(PX.shape, 3.2)], -1).reshape(-1, 3).astype(np.float32)
+    o, d = q @ R + PIV, V(0, 0, -1) @ R
+    n = len(o); s = np.zeros(n, np.float32); mat = np.zeros(n, int); live = np.arange(n)
+    for _ in range(90):
+        dist, m = scene(o[live] + d * s[live, None]); hit = dist < .003
+        mat[live[hit]] = m[hit]; s[live] += np.where(hit, 0, dist * .8); live = live[~hit & (s[live] < 6.6)]
+        if not len(live): break
+    on = np.flatnonzero(mat); p = o[on] + d * s[on, None]; N = np.zeros_like(p)
+    for a in range(3):
+        e = np.zeros(3, np.float32); e[a] = .006; N[:, a] = scene(p + e)[0] - scene(p - e)[0]
+    N = norm(N); L = norm(V(-.45, .62, .75)) @ R; back = norm(V(.25, .55, -.75)) @ R
+    sh = np.ones(len(on), np.float32); st = np.full(len(on), .03, np.float32)
+    for _ in range(16):
+        dd = scene(p + N * .012 + L * st[:, None])[0]; sh = np.minimum(sh, np.clip(10 * dd / st, 0, 1)); st += np.clip(dd, .025, .15)
+    ao = np.clip(scene(p + N * .09)[0] / .09, .2, 1)
+    alb = np.stack([ALB[m] for m in mat[on]]); M = mat[on]
+    f = M == FUR      # countershading: dark back and legs, pale belly and muzzle, fine hair streaks
+    own = scene(p, True)[2]; q = p.copy()
+    for k in range(len(HERD)): q[own == k + 1] = local(p[own == k + 1], *HERD[k][:3])
+    q[own == 0] = local(p[own == 0], *SLED); x, y, z = q.T
+    pale = smooth(-.05, -.17, y) * (np.abs(x) < .45) * .55 + smooth(1.0, 1.08, x) * .5; dark = smooth(-.22, -.36, y) * .45 + smooth(.12, .2, y) * (x < .5) * .20
+    hair = noise(x * 26 + 40, y * 60 + z * 40 + 40)
+    alb[f] = (alb * (1 - dark)[:, None] * (.72 + .56 * hair)[:, None] * (1 - pale)[:, None] + V(.80, .69, .55) * pale[:, None])[f]
+    sx, sy = x, y
+    g = M == GIFT; rib = (np.abs(sx - .12) < .018) | (np.abs(sx - .245) < .015) | (np.abs(z - .06) < .02); alb[g & rib] = V(.95, .74, .34)
+    g2 = g & (sy > .275); alb[g2 & ~rib] = V(.80, .76, .68)
+    dif, bk = np.clip(N @ L, 0, 1) * sh, np.clip(N @ back, 0, 1); rim = np.clip(1 + N @ d, 0, 1)**2.4
+    lamp = world((.67, .365, .20), *SLED); lv = lamp - p; ld = np.linalg.norm(lv, axis=-1); warm = np.clip((N * lv).sum(-1) / ld * .7 + .3, 0, 1) / (1 + 14 * ld**2)
+    col = alb * ((.21 + .12 * N[:, 1:2]) * ao[:, None] * V(.65, .85, 1.35) + 1.05 * dif[:, None] * V(1, .93, .82) + 1.9 * lamp_on * warm[:, None] * V(1, .62, .25))
+    col += (rim * (.22 + .95 * bk))[:, None] * V(1.0, .80, .52) * .85
+    spec = np.clip(N @ norm(L - d), 0, 1)**38 * sh; shiny = np.isin(M, [HULL, GOLD, EYE]); col[shiny] += spec[shiny, None] * V(1, .9, .7) * .9
+    col[M == LAMP] = V(.25, .18, .10) + V(1.35, .97, .45) * lamp_on
+    rgb, a = np.zeros((n, 3), np.float32), np.zeros(n, np.float32); col *= 1.35; keep = np.ones(len(on), bool)
+    if building:       # sleigh grows nose-ward, each deer from hoof to antler, then the traces
+        born = np.where(own == 0, 5.3 + (x + .75) / 1.55 * 1.0, np.where(own == 4, 6.6 + (p[:, 0] + 1.2) / 6 * 2.1, 6.4 + (own - 1) * .72 + (y + .66) / 1.9 * .70)) + (CELLHASH.reshape(-1)[on] - .5) * .16
+        age = t - born; keep = age > 0; col += (np.exp(-np.maximum(age, 0) * 7) * 1.1)[:, None] * V(1, .82, .48)
+    rgb[on[keep]] = col[keep]; a[on[keep]] = 1
+    return rgb.reshape(GH, GW, 3), a.reshape(GH, GW)
+
+def project(m): v = R @ (V(*m) - PIV); return CENTER[0] + v[0] * SCALE, CENTER[1] - v[1] * SCALE
+def pool(a): return a.reshape(ROWS, SS, COLS, SS, -1).mean((1, 3))
+
+FONT = ImageFont.truetype(MONO, round(CW * 1.66))
+def atlas(chars):
+    out = np.zeros((len(chars), CH, CW), np.float32)
+    for i, c in enumerate(chars):
+        im = Image.new("L", (CW, CH)); ImageDraw.Draw(im).text((CW / 2, CH / 2), c, font=FONT, fill=255, anchor="mm"); out[i] = np.asarray(im) / 255
+    return out
+ATLAS = atlas(RAMP + EDGE + "+"); COV = ATLAS.mean((1, 2)); ORDER = np.argsort(COV[:len(RAMP)])
+
+STATIC = {}
+HC = np.random.default_rng(4).random((ROWS, COLS)).astype(np.float32); CELLHASH = np.repeat(np.repeat(HC, SS, 0), SS, 1)
+_r = np.random.default_rng(5)
+STARS = np.stack([_r.integers(COLS, size=230), _r.integers(int(ROWS * .74), size=230), _r.uniform(.4, 1, 230), _r.uniform(0, 6.28, 230), _r.integers(1, 5, 230)], 1)
+FLAKES = np.stack([_r.uniform(0, COLS, 210), _r.random(210), _r.integers(1, 4, 210), _r.uniform(0, 6.28, 210)], 1)
+DUST = np.stack([_r.random(260), _r.normal(0, 1, 260), _r.uniform(-.2, .2, 260), _r.random(260), _r.integers(1, 4, 260)], 1)
+BAYER = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]])[np.arange(ROWS)[:, None] % 4, np.arange(COLS) % 4] / 16 - .47) * .07
+HOOK, WIPE = .85, .45
+
+def grow(t, t0, dur, lo, hi):
+    """Bottom-up reveal for a backdrop layer: visibility and heat of the advancing edge."""
+    age = t - (t0 + np.clip((hi - PY) / (hi - lo), 0, 1) * dur + (CELLHASH - .5) * .22)
+    return (age > 0).astype(np.float32), (np.exp(-np.maximum(age, 0) * 6) * (age > 0)).astype(np.float32)
+
+def render(t):
+    if not STATIC: STATIC["sky"], STATIC["layers"] = sky_and_moon(), layers()
+    building = t >= HOOK + WIPE; T = t if building else t + DUR      # opening flash continues the last second, so the clip loops
+    now = t if building else 99.
+    sky, glow, moon, disc = STATIC["sky"]
+    gate = lambda *a: grow(now, *a) if now < 9 else (1., 0.)
+    k, _ = gate(1.35, .5, 0, TOP); bg = sky * np.reshape(k, (*np.shape(k), 1) if np.ndim(k) else ())
+    mk, mh = gate(1.6, 1.5, 145, 975); ex = lambda v: v[..., None] if np.ndim(v) else v
+    bg = bg + glow * smooth(1.8, 3.2, now); d = disc * ex(mk); bg = bg * (1 - d) + moon * d + V(1, .85, .5) * ex(mh) * disc * .7
+    win = smooth(5.0, 5.3, now) * (.92 + .08 * np.sin(T * 2 * np.pi * 14 / DUR))
+    for name, a in (("far", (3.0, .8, 960, 1200)), ("near", (3.4, .7, 1060, 1260)), ("village", (3.9, .9, 1090, TOP)), ("front", (4.4, .8, 1050, 1410))):
+        c, al, em = scrolled(STATIC["layers"][name], SPEED[name] * T); v, h = gate(*a); al = (al * v)[..., None]
+        bg = bg * (1 - al) + c * al + (V(.55, .75, 1) * ex(h) * al * .55) + em * win * al
+    lamp = smooth(8.75, 8.9, now) * (1 + 1.2 * np.exp(-max(now - 8.8, 0) * 3)) * (1 + .10 * np.sin(T * 2 * np.pi * 37 / DUR) + .06 * np.sin(T * 2 * np.pi * 61 / DUR))
+    if now > 5.1: col, a = team(t, T, now < 9.2, lamp)
+    else: col, a = np.zeros((GH, GW, 3), np.float32), np.zeros((GH, GW), np.float32); pose(T)
+    halo = Image.fromarray((a * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(1.1))
+    bg = bg * (1 - .60 * np.asarray(halo, np.float32)[..., None] / 255)
+    cells = pool(bg * (1 - a[..., None]) + np.clip(col, 0, 1.6) * a[..., None]); cover = pool(a[..., None])[..., 0]
+    # light keeps travelling through every glyph: two crossing waves shift brightness, and glyphs change band with it
+    yy, xx = np.mgrid[0:ROWS, 0:COLS]; w = 2 * np.pi * T / DUR
+    flow = np.sin(w * 8 - (xx * .062 + yy * .105)) * .6 + np.sin(w * 5 + xx * .045 - yy * .07 + 1) * .4 + (HC - .5) * .5
+    cells = cells * (1 + flow * np.where(cover > .3, .16, .30))[..., None]
+    lum = cells.max(-1); tone = np.clip(lum, 0, 1)**.62
+    gi = ORDER[np.clip((tone + BAYER) * len(RAMP), 0, len(RAMP) - 1).astype(int)]; gi[lum < .004] = 0
+    pad = np.pad(cover, 1, mode="edge"); gx = (pad[:-2, 2:] + 2*pad[1:-1, 2:] + pad[2:, 2:] - pad[:-2, :-2] - 2*pad[1:-1, :-2] - pad[2:, :-2])
+    gy = (pad[2:, :-2] + 2*pad[2:, 1:-1] + pad[2:, 2:] - pad[:-2, :-2] - 2*pad[:-2, 1:-1] - pad[:-2, 2:])
+    edge = (np.hypot(gx / CW, gy / CH) > .25) & (cover > .22) & (cover < .97)
+    ang = np.arctan2(gy / CH, gx / CW); sector = np.round(ang / (np.pi / 4)).astype(int) % 4
+    gi = np.where(edge, len(RAMP) + np.array([0, 1, 2, 3])[sector], gi)
+    ink = cells / np.maximum(lum, 1e-3)[..., None] * np.clip(lum, 0, 1)[..., None]**.42
+    gi = gi.copy(); on = smooth(1.3, 1.9, now)
+    x, y, b, f, n = STARS.T; x, y = x.astype(int), y.astype(int); tw = b * (.55 + .45 * np.sin(w * n * 3 + f)) * on; ok = (lum[y, x] < .12) & (tw > .15)
+    gi[y[ok], x[ok]] = np.where(tw[ok] > .7, RAMP.index("+"), RAMP.index(".")); ink[y[ok], x[ok]] = V(.85, .9, 1) * tw[ok, None]
+    x, y, n, f = FLAKES.T; x = (x - .9 * n * T * 3 + 2 * np.sin(w * 3 + f)).astype(int) % COLS; y = (((y + n * T / DUR) % 1) * ROWS).astype(int); ok = (cover[y, x] < .1) & (now > 3)
+    gi[y[ok], x[ok]] = np.array([0, RAMP.index("."), RAMP.index("+"), RAMP.index("*")])[n[ok].astype(int)]; ink[y[ok], x[ok]] = V(.88, .93, 1) * (.35 + .2 * n[ok, None])
+    if now > 6.3:      # gold wake streams back from the runners
+        u = (DUST[:, 0] + T * DUST[:, 4] * 3 / DUR) % 1
+        for (_, j, z, q, _), v in zip(DUST, u):
+            if q > smooth(6.3, 8.8, now): continue
+            px, py = project(world((-.62 - 1.5 * v, -.33 - .32 * v + j * (.03 + .11 * v), z), *SLED)); c, r_ = int(px // CW), int(py // CH)
+            if 0 <= c < COLS and 0 <= r_ < ROWS and cover[r_, c] < .2: gi[r_, c] = RAMP.index("*+:."[int(v * 3.99)]); ink[r_, c] = V(1, .80, .42) * (1 - .65 * v)
+    if not building and t > HOOK: gone = HC < (t - HOOK) / WIPE * 1.05; gi[gone] = 0; cells = np.where(gone[..., None], 0, cells)
+    mask = ATLAS[gi].transpose(0, 2, 1, 3).reshape(TOP, W); up = lambda x: np.repeat(np.repeat(x, CH, 0), CW, 1)
+    img = V(.012, .018, .045) + up(cells) * .30 + mask[..., None] * up(np.clip(ink, 0, 1)) * .95
+    hot = Image.fromarray((np.clip(cells - .62, 0, 1) * 255).astype(np.uint8)).resize((W // 4, TOP // 4), Image.BILINEAR)
+    for rad, g in ((4, .30), (14, .34)): img += np.asarray(hot.filter(ImageFilter.GaussianBlur(rad)).resize((W, TOP), Image.BILINEAR), np.float32) / 255 * g
+    if lamp > 0 and not (not building and t > HOOK + .2):
+        lx, ly = project(world((.67, .365, .20), *SLED)); lr2 = (np.arange(W) - lx)**2 + (np.arange(TOP)[:, None] - ly)**2
+        img += ((np.exp(-lr2 / 300) * .55 + np.exp(-lr2 / 4200) * .30) * lamp)[..., None] * V(1, .66, .26)
+    return Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8)), int(((lum > .15) & (gi > 0)).sum())
+
+# (text, typing starts, typing ends) - each line is typed just before its layer grows
+CODE = [("sky = night(stars=230)", .95, 1.45), ("moon = rise(sky, r=415, craters=34)", 1.5, 2.6), ("hills = snow(fbm(x, octaves=5))", 2.8, 3.7), ("village = pines(hills) + houses(3)", 3.8, 4.9),
+        ("sled = carve(hull, runners) + gifts", 5.05, 6.2), ("herd = [reindeer(k) for k in range(3)]", 6.25, 8.2), ("lantern.light()", 8.3, 8.8), ("while snowing: gallop(herd, sled)", 9.0, 10.3)]
+KEY = {"for", "in", "while"}
+SF, CF = ImageFont.truetype(MONO, 21), ImageFont.truetype(MONO, 26)
+def frame(t):
+    top, n = render(t); img = Image.new("RGB", (W, H), (7, 9, 17)); img.paste(top, (0, 0)); d = ImageDraw.Draw(img)
+    d.line([0, TOP, W, TOP], fill=(58, 60, 76), width=2); d.text((36, TOP + 22), "sleigh.py", font=SF, fill=(226, 222, 212))
+    deer_n = 3 if t < HOOK else int(np.clip((t - 6.4) / .72, 0, 3)); d.text((W - 36, TOP + 22), f"lit {n:>6,}   reindeer {deer_n}/3   t {t:05.2f}", font=SF, fill=(255, 190, 100), anchor="ra")
+    cur = None
+    for i, (line, t0, t1) in enumerate(CODE):
+        if t < t0 and t > HOOK or (HOOK < t < HOOK + .1): break
+        m = len(line) if t <= HOOK else int(len(line) * np.clip((t - t0) / (t1 - t0), 0, 1)); yy = TOP + 82 + i * 47; x = 104
+        d.text((36, yy), str(118 + i), font=CF, fill=(84, 90, 112)); done = 0
+        for tok in re.findall(r"\w+|\s+|[^\w\s]", line):
+            s = tok[:max(0, m - done)]; done += len(tok); fn = line[done:done + 1] == "("
+            c = (255, 128, 112) if tok in KEY else (255, 196, 104) if tok.isdigit() else (150, 205, 255) if fn else (222, 226, 238) if tok.isalnum() else (150, 158, 180)
+            d.text((x, yy), s, font=CF, fill=c); x += d.textlength(s, font=CF)
+        cur = (x + 3, yy)
+    if cur and int(t * 2.4) % 2 == 0: d.rectangle([cur[0], cur[1] + 3, cur[0] + 14, cur[1] + 29], fill=(255, 190, 100))
+    return img
+def raw(f): return frame(f / FPS).tobytes()
+if __name__ == "__main__":
+    if sys.argv[1] == "still": frame(float(sys.argv[3])).save(sys.argv[2])
+    else:
+        STATIC["sky"], STATIC["layers"] = sky_and_moon(), layers()
+        ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+              "-t", str(DUR), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-movflags", "+faststart", sys.argv[2]], stdin=subprocess.PIPE)
+        with mp.get_context("fork").Pool(4) as pool_:
+            for i, b in enumerate(pool_.imap(raw, range(int(FPS * DUR)), chunksize=2)):
+                ff.stdin.write(b)
+                if i % 150 == 0: print(i, flush=True)
+        ff.stdin.close(); ff.wait()

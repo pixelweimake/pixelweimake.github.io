@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# (c) 2026 pixel.weimake. You may download, run and study this program.
+# No commercial use. Do not republish it or its output as your own.
+"""snowglobe.py - a 3D snow globe that builds itself, then turns once and stirs up its snow, in coloured
+glyphs. Original shapes (signed distance fields), no image or model assets.
+Shares glyph helpers with ../sleigh/make_sleigh_v3.py.
+Usage: make_snowglobe_v4.py still OUT.png T | video OUT.mp4"""
+import multiprocessing as mp, re, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sleigh"))
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from make_sleigh_v3 import (V, W, H, TOP, CW, CH, SS, COLS, ROWS, GW, GH, PX, PY, MONO, RAMP, ATLAS, ORDER, BAYER, HC, KEY,
+                            FPS, HOOK, WIPE, norm, smooth, capsule, ellipsoid, box, polygon, noise, fbm, pool)
+
+R0, CX, CY, PITCH = 468., 540., 590., .15
+DUR, TURN = 24.0, 12.1
+# when each layer grows (start, seconds); inside the glass a rising plane uncovers the solid shapes
+GROW = {"base": (1.67, 1.5), "glass": (3.18, 1.42), "ground": (4.68, 1.12), "cabin": (5.88, 1.88), "pines": (7.82, 1.72), "man": (9.62, 1.27)}
+LIMIT = {}
+def clock(now):
+    """Current height of the growing plane for every layer inside the glass."""
+    for k, (lo, hi) in {"ground": (-1., -.24), "cabin": (-.50, .40), "pines": (-.55, .50), "man": (-.50, .20)}.items():
+        t0, d = GROW[k]; f = (now - t0) / d; LIMIT[k] = None if f <= 0 else 9. if f >= 1 else lo + (hi - lo) * f
+SNOW, WALL, STONE, PINE, BODY, RED, COAL, CARROT, HAT, POST, BULB = range(1, 12)
+sp, cp = np.sin(PITCH), np.cos(PITCH)
+VIEW = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]], np.float32)      # model -> view
+CAB, CABYAW = (-.10, -.34, -.10), .52
+MAN, LAMPP = (.40, -.415, .40), (-.50, -.42, .36)
+PINES = [(.56, -.22, .80, 0.), (-.60, -.26, .70, 1.), (.22, -.62, .86, 2.), (-.26, -.66, .66, 3.), (.72, .14, .42, 4.)]
+
+def ground(x, z):
+    return -.43 + .07 * np.exp(-((x + .1)**2 + (z + .1)**2) / .30) + .05 * (noise(x * 3 + 20, z * 3 + 20) - .5) - .10 * np.clip(np.hypot(x, z) - .5, 0, 1)
+def turn(p, a): c, s = np.cos(a), np.sin(a); return np.stack([p[..., 0] * c - p[..., 2] * s, p[..., 1], p[..., 0] * s + p[..., 2] * c], -1)
+def cabin_local(p): return turn(p - V(*CAB), CABYAW)
+
+def parts(p):
+    x, y, z = p[..., 0], p[..., 1], p[..., 2]; out = []
+    def clip(key, items): return items if LIMIT[key] > 5 else [(np.maximum(d, y - LIMIT[key]), m) for d, m in items]
+    if LIMIT["ground"] is not None: out += clip("ground", [((y - ground(x, z)) * .8, SNOW)])
+    if LIMIT["cabin"] is not None:
+        keep, out = out, []
+        q = cabin_local(p); a, b, c = q[..., 0], q[..., 1], q[..., 2]
+        roof = np.abs(c) * .66 + (b - .52) * .75
+        wall = np.maximum.reduce([np.abs(a) - .28, np.abs(c) - .21, roof, -b - .1]) - .006 * np.abs(np.sin(b * 75))
+        lip = .010 * np.sin(a * 17 + 1) + .005 * np.sin(a * 39)
+        slab = np.maximum.reduce([np.abs(roof - .034) - .040, np.abs(a) - .35, np.abs(c) - .315 - lip]) * .9
+        out += [(wall * .8, WALL), (slab, SNOW)]
+        out += [(box(q, (.15, .52, -.09), (.045, .13, .045), r=.008), STONE), (ellipsoid(q, (.15, .665, -.09), (.070, .034, .070)), SNOW)]
+        out = keep + clip("cabin", out)
+    if LIMIT["pines"] is not None:
+        keep, out = out, []
+        for px, pz, h, seed in PINES:
+            g = float(ground(np.float32(px), np.float32(pz))); u = (y - g) / h; r = np.hypot(x - px, z - pz); th = np.arctan2(z - pz, x - px)
+            k = np.clip(u, .08, 1); tier = (k * 5.4 + .06 * np.sin(th * 3 + seed)) % 1
+            rad = h * .36 * (1 - k)**.9 * (.60 + .52 * (1 - tier)) * (1 + .10 * np.sin(th * 9 + seed * 2 + np.floor(k * 5.4) * 2))
+            cone = np.maximum(r - rad, np.maximum((u - 1) * h, (.08 - u) * h)); out.append((cone * .45, PINE))
+            out.append((np.maximum(r - .022, np.abs(y - g) - .08), WALL))
+        out = keep + clip("pines", out)
+    if LIMIT["man"] is not None:
+        keep, out = out, []
+        m = p - V(*MAN); s = np.minimum.reduce([ellipsoid(m, (0, .085, 0), (.115, .105, .115)), ellipsoid(m, (0, .235, 0), (.083, .080, .083)), ellipsoid(m, (0, .355, 0), (.062, .060, .062))]); out.append((s, BODY))
+        ring = np.hypot(np.hypot(m[..., 0], m[..., 2]) - .052, m[..., 1] - .302) - .021
+        out.append((np.minimum(ring, capsule(m, (.045, .30, .055), (.065, .19, .085), .020, .024)), RED))
+        out.append((capsule(m, (0, .352, .055), (.012, .345, .135), .015, .004), CARROT))
+        out.append((np.minimum.reduce([np.linalg.norm(m - V(*e), axis=-1) - r for e, r in [((-.024, .372, .054), .011), ((.024, .372, .054), .011), ((0, .262, .079), .010), ((0, .222, .083), .010)]]), COAL))
+        rr = np.hypot(m[..., 0], m[..., 2])
+        out.append((np.minimum(np.maximum(rr - .078, np.abs(m[..., 1] - .408) - .007), np.maximum(rr - .047, np.abs(m[..., 1] - .455) - .045)), HAT))
+        out.append((np.minimum(capsule(m, (.07, .25, 0), (.19, .33, .02), .009, .007), capsule(m, (-.07, .25, 0), (-.19, .32, .02), .009, .007)), WALL))
+        l = p - V(*LAMPP); rr = np.hypot(l[..., 0], l[..., 2])
+        out.append((np.minimum(np.maximum(rr - .013, np.abs(l[..., 1] - .19) - .20), np.maximum(rr - .045 + (l[..., 1] - .47) * .8, np.abs(l[..., 1] - .488) - .018)), POST))
+        out.append((ellipsoid(l, (0, .43, 0), (.036, .045, .036)), BULB))
+        out = keep + clip("man", out)
+    return out
+def scene(p):
+    q = parts(p)
+    if not q: return np.full(p.shape[:-1], 9., np.float32), np.zeros(p.shape[:-1], int)
+    D = np.stack([d for d, _ in q]).astype(np.float32); k = D.argmin(0); return np.take_along_axis(D, k[None], 0)[0], np.array([m for _, m in q])[k]
+
+LATHE = [(0, -.70), (.70, -.70), (.735, -.725), (.735, -.775), (.70, -.80), (.765, -.85), (.80, -.95), (.90, -1.07), (.935, -1.10), (.935, -1.19), (.90, -1.225), (0, -1.225)]
+def base(p): return polygon(np.hypot(p[..., 0], p[..., 2]), p[..., 1], LATHE) - .008
+ALB = {SNOW: V(.80, .88, 1.0), WALL: V(.42, .225, .115), STONE: V(.36, .30, .30), PINE: V(.05, .36, .20), BODY: V(.92, .95, 1.0), RED: V(.86, .06, .08), COAL: V(.02, .02, .03),
+       CARROT: V(1.0, .42, .08), HAT: V(.07, .06, .11), POST: V(.10, .09, .11), BULB: V(1, .8, .4)}
+L = norm(V(-.42, .62, .72)) @ VIEW
+def normals(f, p, e=.004):
+    n = np.zeros_like(p)
+    for a in range(3): d = np.zeros(3, np.float32); d[a] = e; n[:, a] = f(p + d) - f(p - d)
+    return norm(n)
+
+def interior(yaw, glow):
+    """Ray-march the little world inside the glass; returns rgb and depth at sample resolution."""
+    sx, sy = (PX - CX) / R0, -(PY - CY) / R0; rho = np.hypot(sx, sy); on = np.flatnonzero(rho < .985)
+    q = np.stack([sx, sy, np.sqrt(np.clip(1 - rho**2, 0, 1))], -1).reshape(-1, 3)[on].astype(np.float32)
+    dv = V(0, 0, -1); eta = 1 / 1.10; ci = q[:, 2]; ct = np.sqrt(1 - eta**2 * (1 - ci**2)); d = eta * dv + (eta * ci - ct)[:, None] * q   # water bends rays toward the middle
+    toM = lambda v: turn(v @ VIEW, yaw); o, d = toM(q * .965), norm(toM(d)); n = len(o); far = -2 * (o * d).sum(1)
+    s = np.zeros(n, np.float32); mat = np.zeros(n, int); live = np.arange(n)
+    for _ in range(80):
+        dist, m = scene(o[live] + d[live] * s[live, None]); hit = dist < .0025; mat[live[hit]] = m[hit]; s[live] += np.where(hit, 0, dist * .9); live = live[~hit & (s[live] < far[live])]
+        if not len(live): break
+    if not mat.any(): mat[:1] = SNOW          # nothing built yet: keep one harmless sample
+    k = np.flatnonzero(mat); p = o[k] + d[k] * s[k, None]; M = mat[k]; N = normals(lambda v: scene(v)[0], p); cut = s[k] < .004; N[cut] = norm(o[k][cut])
+    Lm = turn(L[None], yaw)[0]; sh = np.ones(len(k), np.float32); st = np.full(len(k), .02, np.float32)
+    for _ in range(18):
+        dd = scene(p + N * .01 + Lm * st[:, None])[0]; sh = np.minimum(sh, np.clip(9 * dd / st, 0, 1)); st += np.clip(dd, .015, .10)
+    ao = np.clip(scene(p + N * .06)[0] / .06, .15, 1); alb = np.stack([ALB[m] for m in M]); emit = np.zeros_like(alb)
+    c = cabin_local(p); a, b, z = c.T; f = (M == WALL) & (np.abs(a) < .30) & (np.abs(z) < .24) & (b > -.02)
+    alb[f] *= (.72 + .5 * np.abs(np.sin(b[f] * 37.5)))[:, None]
+    front, side = f & (z > .19), f & (a > .262)
+    def pane(m, u, v, cu, cv, hu, hv):
+        i = m & (np.abs(u - cu) < hu) & (np.abs(v - cv) < hv); fr = m & (np.abs(u - cu) < hu + .016) & (np.abs(v - cv) < hv + .016) & ~i; bar = i & ((np.abs(u - cu) < .006) | (np.abs(v - cv) < .006))
+        alb[fr | bar] = V(.70, .62, .55); emit[i & ~bar] = V(1.25, .80, .30) * glow
+    pane(front, a, b, -.175, .155, .046, .050); pane(front, a, b, .165, .155, .046, .050); pane(side, z, b, 0, .17, .055, .058)
+    door = front & (np.abs(a + .005) < .052) & (b < .20); alb[door] = V(.55, .06, .07); wreath = front & (np.abs(np.hypot(a + .005, b - .145) - .024) < .010); alb[wreath] = V(.10, .42, .20)
+    t = M == PINE; pn = noise(p[:, 0] * 40 + 90, p[:, 1] * 40 + p[:, 2] * 40 + 90); snowy = t & (N[:, 1] + .9 * (pn - .5) > .60); alb[snowy] = V(.78, .88, 1.0); alb[t & ~snowy] *= (.6 + .9 * pn[t & ~snowy])[:, None]
+    g = M == SNOW; alb[g] *= (.74 + .42 * fbm(p[g, 0] * 9 + 60, p[g, 2] * 9 + p[g, 1] * 6 + 60, 4))[:, None]
+    dif = np.clip(N @ Lm, 0, 1) * sh; col = alb * ((.27 + .15 * N[:, 1:2]) * ao[:, None] * V(.50, .80, 1.45) + .95 * dif[:, None] * V(.92, .97, 1.06))
+    inv = lambda v: v @ np.array([[np.cos(CABYAW), 0, -np.sin(CABYAW)], [0, 1, 0], [np.sin(CABYAW), 0, np.cos(CABYAW)]]).T    # cabin -> globe frame
+    for pos, pw, fall in [(V(*CAB) + inv(V(-.175, .13, .33)), 1.0, 26), (V(*CAB) + inv(V(.165, .13, .33)), 1.0, 26), (V(*CAB) + inv(V(.40, .14, 0)), 1.0, 26), (V(*LAMPP) + V(0, .43, 0), 1.5, 20), (V(*MAN) + V(-.22, .25, .32), .55, 14)]:
+        lv = pos - p; ld = np.linalg.norm(lv, axis=-1); col += alb * (pw * glow * np.clip((N * lv).sum(-1) / np.maximum(ld, 1e-3) * .65 + .35, 0, 1) / (1 + fall * ld**2))[:, None] * V(1.25, .66, .24)
+    rim = np.clip(1 + (N * d[k]).sum(1), 0, 1)**2.5; col += (rim * .30 * ao)[:, None] * V(.55, .78, 1.1) * (~cut)[:, None]
+    # snow packed against the glass: lit from above, fading to blue
+    dy = np.clip((ground(p[:, 0], p[:, 2]) - p[:, 1]) / .34, 0, 1); pack = V(.62, .78, 1.0) * (1 - dy)[:, None]**1.3 + V(.07, .15, .33)
+    col[cut] = (pack * (.80 + .4 * noise(p[:, 0] * 14 + 50, p[:, 1] * 22 + 50))[:, None])[cut]; col += emit
+    for key, mats in (("ground", [SNOW]), ("cabin", [WALL, STONE, SNOW]), ("pines", [PINE]), ("man", [BODY, RED, COAL, CARROT, HAT, POST])):
+        if LIMIT[key] is not None and LIMIT[key] < 5: hot = np.isin(M, mats) & (p[:, 1] < LIMIT[key] + .01); col[hot] += (np.exp(-np.maximum(LIMIT[key] - p[hot, 1], 0) * 22) * 1.1)[:, None] * V(1, .82, .48)
+    col[M == BULB] = V(1.7, 1.2, .55) * max(glow, .15)
+    # night inside the water: deep blue, paler toward the horizon
+    q2 = q[:, 1]; night = V(.020, .055, .150) + V(.10, .22, .40) * np.exp(-((q2 + .22) / .42)**2)[:, None] + V(.02, .05, .10) * (1 - q[:, 2:3])
+    rgb = night.astype(np.float32); rgb[k] = col; haze = np.clip(s[k] / 2, 0, 1)[:, None] * .28; rgb[k] = rgb[k] * (1 - haze) + night[k] * haze
+    full, dep, ids = np.zeros((GH * GW, 3), np.float32), np.full(GH * GW, 9., np.float32), np.zeros(GH * GW, int)
+    full[on] = rgb; dep[on] = far; dep[on[k]] = s[k]; ids[on[k]] = M; return full.reshape(GH, GW, 3), dep.reshape(GH, GW), ids.reshape(GH, GW)
+
+_r = np.random.default_rng(12); NF, CALM = 1050, 110
+FL = dict(a=_r.uniform(0, 2 * np.pi, NF), r=np.sqrt(_r.random(NF)), y=_r.random(NF), w=_r.uniform(.6, 1.5, NF), s=_r.choice([1, 1, 1, 2], NF))
+def ease_in(dt, tau):
+    """0 to 1 with no jump in speed at the start."""
+    return 1 - (1 + dt / tau) * np.exp(-dt / tau)
+def flake_points(T):
+    """Positions of the snow in the globe (view-aligned, y up) and which flakes are airborne."""
+    dt = T - TURN; calm = np.arange(NF) < CALM; y = .92 - (FL["y"] + T * .065 * FL["w"]) % 1 * 1.36; a = FL["a"] + .25 * np.sin(T * .8 + FL["a"] * 3); up = calm & (T > 4.9)
+    if dt > 0:
+        top = -.35 + 1.30 * FL["y"]**.75; fly = -.42 + (top + .42) * ease_in(dt, .65) - .055 * FL["w"] * np.maximum(dt - 1.6, 0)
+        y = np.where(calm, y, fly); up = calm | (fly > -.44); a = a + FL["w"] * (3.1 * ease_in(dt, 1.7) + .012 * dt**2) + (1 - FL["r"]) * 1.2 * ease_in(dt, 1.6)
+    rr = FL["r"] * np.sqrt(np.clip(.88 - y**2, 0, 1)); return np.stack([rr * np.cos(a), y, rr * np.sin(a)], -1), up
+def flakes(img, dep, T):
+    """Snow as real 3D points: hidden behind the cabin, streaked along the swirl."""
+    seen = 0
+    for back in (2, 1, 0):
+        p, up = flake_points(T - back * .030); v = p @ VIEW.T; px, py = CX + v[:, 0] * R0, CY - v[:, 1] * R0; s = np.sqrt(np.clip(1 - v[:, 0]**2 - v[:, 1]**2, 0, 1)) - v[:, 2]
+        i, j = (py * SS / CH).astype(int), (px * SS / CW).astype(int); ok = up & (np.hypot(v[:, 0], v[:, 1]) < .95) & (i > 1) & (i < GH - 2) & (j > 1) & (j < GW - 2); ok[ok] &= s[ok] < dep[i[ok], j[ok]]
+        b = (1.15 - .45 * s) * (1 - .33 * back)
+        for f in np.flatnonzero(ok): n = FL["s"][f]; img[i[f]:i[f] + n, j[f]:j[f] + n] = np.maximum(img[i[f]:i[f] + n, j[f]:j[f] + n], V(1.5, 1.6, 1.75) * b[f])
+        seen = int(ok.sum())
+    return seen
+
+ROOM = {}
+def room(T, glow):
+    """Dim warm room with out-of-focus lights, table top with the globe's light spilled on it."""
+    if not ROOM:
+        r = np.random.default_rng(31); cols = [V(1, .62, .22), V(1, .70, .34), V(.95, .20, .14), V(.20, .62, .48), V(1, .55, .20)]; sets = [np.zeros((GH, GW, 3), np.float32) for _ in range(5)]
+        for i in range(58):
+            x, y, s = r.uniform(-20, W + 20), r.uniform(-10, 1010), r.uniform(15, 50); d = np.hypot(PX - x, PY - y) / s; g = r.uniform(.12, .40)
+            sets[i % 5] += ((smooth(1.05, .92, d) * (.62 + .38 * smooth(.6, 1, d)) * g)[..., None] * cols[r.integers(5)]).astype(np.float32)
+        u, zt = (PX - CX) / R0, (-(PY - 590.) / R0 + 1.235 * cp) / -sp; w = -zt * cp; plank = np.abs((w * 1.3 + 40) % 1 - .5) > .485
+        ROOM["wood"] = (V(.40, .175, .080) * (.45 + 1.1 * fbm(u * 1.1 + 20, w * 9 + 20, 4))[..., None] * np.where(plank, .35, 1)[..., None]).astype(np.float32)
+        ROOM["w"], ROOM["table"], ROOM["sets"] = w, (zt > -2.1) & (PY > 590), sets
+    img = V(.030, .018, .034) + V(.040, .018, .012) * (PY / TOP)[..., None]
+    for i, b in enumerate(ROOM["sets"]): img = img + b * (.72 + .34 * np.sin(2 * np.pi * T / DUR * (5 + i) + i * 1.7))
+    u, w, table = (PX - CX) / R0, ROOM["w"], ROOM["table"]; rr = np.hypot(u, w); lit = np.exp(-((rr - 1.0) / .75)**2) * .9 * glow + .35
+    tcol = ROOM["wood"] * (lit * (.25 + .75 * smooth(.86, 1.25, rr)))[..., None] * V(1.25, 1.0, .85) + V(.10, .16, .26) * (np.exp(-((u + .1)**2 / .5 + (w - 1.35)**2 / .10)) * .42 * glow)[..., None]
+    img[table] = tcol[table]; return img.astype(np.float32)
+
+def shade_base(t, glow):
+    sx, sy = (PX - CX) / R0, -(PY - CY) / R0; on = np.flatnonzero((np.abs(sx) < 1.0) & (sy < -.5) & (sy > -1.42))
+    o = np.stack([sx, sy, np.full_like(sx, 1.8)], -1).reshape(-1, 3)[on].astype(np.float32) @ VIEW; d = V(0, 0, -1) @ VIEW; s = np.zeros(len(on), np.float32); hit = np.zeros(len(on), bool)
+    for _ in range(50): dd = base(o + d * s[:, None]); hit |= dd < .002; s += np.where(hit, 0, dd * .95); 
+    k = np.flatnonzero(hit & (s < 3.5)); p = o[k] + d * s[k, None]; N = normals(base, p); y = p[:, 1]; th = np.arctan2(p[:, 0], p[:, 2])
+    gold = (y > -.80) | ((y < -1.10) & (y > -1.19)); grain = fbm(th * 5 + 30, y * 34 + 60, 4); alb = np.where(gold[:, None], V(1.0, .66, .24), V(.40, .150, .070) * (.55 + .95 * grain)[:, None])
+    # engraved snowflake-and-star frieze on the wide wooden band
+    band = np.abs(y + .985) < .052; ph = (th * 4.2 / np.pi * 3) % 1 - .5; dia = np.abs(ph) * .15 + np.abs(y + .985); mark = band & ((dia < .030) | (np.abs(dia - .046) < .006)); alb[mark] = V(1.0, .72, .30)
+    dif = np.clip(N @ L, 0, 1); h = np.clip(N @ norm(L - d), 0, 1); spec = np.where(gold, h**26 * 1.1, h**40 * .55); warm = np.clip(N[:, 1] * .5 + .5, 0, 1) * np.exp(-(y + .72) * -2.2) * glow
+    env = np.where(gold, .35 + .55 * np.sin(N[:, 0] * 5 + N[:, 1] * 6 + 1)**2, .30); col = alb * (env * .6 + .85 * dif + .55 * warm)[:, None] * V(1.05, .97, .90) + spec[:, None] * V(1, .90, .72)
+    col += (np.clip(1 + N @ d, 0, 1)**2.6 * .35)[:, None] * V(1, .60, .30); full, a, z = np.zeros((GH * GW, 3), np.float32), np.zeros(GH * GW, np.float32), np.full(GH * GW, -9., np.float32)
+    full[on[k]] = col; a[on[k]] = 1; z[on[k]] = 1.8 - s[k]; return full.reshape(GH, GW, 3), a.reshape(GH, GW), z.reshape(GH, GW)
+
+def glass(img, t, glow):
+    """Fresnel rim, curved window reflection, room lights sliding along the edge."""
+    sx, sy = (PX - CX) / R0, -(PY - CY) / R0; rho = np.hypot(sx, sy); inn = rho < 1; nz = np.sqrt(np.clip(1 - rho**2, 0, 1)); fr = (1 - nz)**3.2; ang = np.arctan2(sy, sx)
+    out = img + (fr * (.40 + .60 * np.clip(np.cos(ang - 2.35), 0, 1) + .45 * np.clip(np.cos(ang + .75), 0, 1)))[..., None] * V(.62, .80, 1.05) * 1.05
+    u, v = sx / (nz + .55), sy / (nz + .55)
+    for (u0, u1, v0, v1), g in [((-.88, -.67, .33, .60), .62), ((-.64, -.47, .37, .72), .50), ((-.85, -.68, .12, .27), .30)]:
+        k = smooth(u0 - .02, u0 + .02, u) * smooth(u1 + .02, u1 - .02, u) * smooth(v0 - .02, v0 + .02, v) * smooth(v1 + .02, v1 - .02, v); out += (k * g * (.6 + .4 * smooth(v0, v1, v)))[..., None] * V(.86, .94, 1.0)
+    out += (np.exp(-((rho - .93) / .030)**2) * np.clip(np.cos(ang + .85), 0, 1)**5 * .75 * glow)[..., None] * V(1, .62, .26)
+    for a0, c in [(.35, V(1, .6, .2)), (.75, V(1, .3, .2)), (1.15, V(1, .7, .3)), (2.95, V(.3, .8, .6))]:
+        out += (np.exp(-(((sx - .945 * np.cos(a0)) / .022)**2 + ((sy - .945 * np.sin(a0)) / .035)**2)) * .85)[..., None] * c
+    return np.where(inn[..., None], out, img), smooth(1.004, .996, rho)
+
+def edges(c, thr):
+    p = np.pad(c, 1, mode="edge"); gx = p[:-2, 2:] + 2 * p[1:-1, 2:] + p[2:, 2:] - p[:-2, :-2] - 2 * p[1:-1, :-2] - p[2:, :-2]; gy = p[2:, :-2] + 2 * p[2:, 1:-1] + p[2:, 2:] - p[:-2, :-2] - 2 * p[:-2, 1:-1] - p[:-2, 2:]
+    return (np.hypot(gx / CW, gy / CH) > thr) & (c > .2) & (c < .97), np.round(np.arctan2(gy / CH, gx / CW) / (np.pi / 4)).astype(int) % 4
+
+def turn_angle(T):
+    """Front view while building, then one full turn that is quickest across the back."""
+    return -.42 + .035 * (T - 1) if T < TURN else -.42 + .035 * (T - 1) + (2 * np.pi - .42) * smooth(TURN, DUR + .9, T)
+def sweep(now, key, lo, hi):
+    t0, d = GROW[key]; age = now - (t0 + np.clip((hi - PY) / (hi - lo), 0, 1) * d + (np.repeat(np.repeat(HC, SS, 0), SS, 1) - .5) * .16)
+    return (age > 0).astype(np.float32), np.exp(-np.maximum(age, 0) * 7) * (age > 0)
+
+def render(t):
+    building = t >= HOOK + WIPE; T = t if building else t + DUR; now = T; clock(now)      # opening flash continues the last second, so the clip loops
+    light = smooth(11.1, 11.5, now) * (1 + .8 * np.exp(-max(now - 11.3, 0) * 2)) * (1 + .05 * np.sin(2 * np.pi * T / DUR * 31) + .04 * np.sin(2 * np.pi * T / DUR * 53)); yaw = turn_angle(T)
+    img = room(T, .25 + .75 * light) * smooth(1.25, 2.3, now); gk, gh = sweep(now, "glass", 122, 930); bk, bh = sweep(now, "base", 890, 1215); seen = 0; ids = np.zeros((GH, GW), int); disc = np.zeros((GH, GW), np.float32)
+    if now > GROW["glass"][0] - .1:
+        inside, dep, ids = interior(yaw, light); seen = flakes(inside, dep, T); g, disc = glass(inside, T, .2 + .8 * light); disc = disc * gk
+        img = img * (1 - disc[..., None]) + (g + (gh * .7)[..., None] * V(.6, .82, 1.1)) * disc[..., None]
+        halo = np.exp(-np.maximum(np.hypot(PX - CX, PY - CY) / R0 - 1, 0) * 7) * (1 - disc) * gk; img += halo[..., None] * V(.10, .20, .36) * (.25 + .30 * light)
+    b, ba, bz = shade_base(T, .2 + .8 * light); zs = np.where(disc > .5, np.sqrt(np.clip(1 - ((PX - CX)**2 + (PY - CY)**2) / R0**2, 0, 1)), -9); ba = ba * (bz > zs) * bk
+    img = img * (1 - ba[..., None]) + (b + (bh * .9)[..., None] * V(1, .78, .42)) * ba[..., None]
+    cells = pool(img); w = 2 * np.pi * T / DUR; yy, xx = np.mgrid[0:ROWS, 0:COLS]
+    cells *= (1 + .19 * (np.sin(w * 8 - (xx * .062 + yy * .105)) * .6 + np.sin(w * 5 + xx * .045 - yy * .07 + 1) * .4 + (HC - .5) * .5))[..., None]
+    lum = cells.max(-1); tone = np.clip(lum, 0, 1)**.62; gi = ORDER[np.clip((tone + BAYER) * len(RAMP), 0, len(RAMP) - 1).astype(int)]; gi[lum < .004] = 0
+    obj = pool(((ids > SNOW) & (ba < .5) & (disc > .5)).astype(np.float32)[..., None])[..., 0]
+    for c, th in ((np.maximum(pool(disc[..., None])[..., 0], pool(ba[..., None])[..., 0]), .22), (obj, .25)): e, sec = edges(c, th); gi = np.where(e, len(RAMP) + sec, gi)
+    if not building and t > HOOK: gone = HC < (t - HOOK) / WIPE * 1.05; gi[gone] = 0; cells = np.where(gone[..., None], 0, cells)
+    ink = cells / np.maximum(lum, 1e-3)[..., None] * np.clip(lum, 0, 1)[..., None]**.42; mask = ATLAS[gi].transpose(0, 2, 1, 3).reshape(TOP, W); up = lambda x: np.repeat(np.repeat(x, CH, 0), CW, 1)
+    out = V(.018, .012, .020) + up(cells) * .30 + mask[..., None] * up(np.clip(ink, 0, 1)) * .95; hot = Image.fromarray((np.clip(cells - .72, 0, 1) * 255).astype(np.uint8)).resize((W // 4, TOP // 4), Image.BILINEAR)
+    for rad, k in ((4, .34), (15, .42)): out += np.asarray(hot.filter(ImageFilter.GaussianBlur(rad)).resize((W, TOP), Image.BILINEAR), np.float32) / 255 * k
+    return Image.fromarray((np.clip(out, 0, 1) * 255).astype(np.uint8)), seen, int(round(np.degrees(yaw))) % 360
+
+CODE = [("base = turn(walnut) + inlay(brass)", 1.0, 3.03), ("globe = glass(r=1.0, water=True)", 3.1, 4.53), ("ground = snow(globe, depth=.57)", 4.6, 5.73), ("cabin = logs() + roof(snow)", 5.8, 7.6),
+        ("woods = [pine(k) for k in range(5)]", 7.68, 9.4), ("snowman = roll(3).dress(scarf, hat)", 9.48, 10.82), ("cabin.windows.light()", 10.9, 11.27), ("turn(globe, 360).stir(snow)", 11.43, 12.85)]
+SF, CF = ImageFont.truetype(MONO, 21), ImageFont.truetype(MONO, 26)
+def frame(t):
+    top, seen, deg = render(t); img = Image.new("RGB", (W, H), (10, 8, 14)); img.paste(top, (0, 0)); d = ImageDraw.Draw(img); cur = None
+    d.line([0, TOP, W, TOP], fill=(76, 58, 58), width=2); d.text((36, TOP + 22), "snowglobe.py", font=SF, fill=(226, 222, 212)); d.text((W - 36, TOP + 22), f"snow {seen:>4}   turn {deg:>3} deg   t {t:05.2f}", font=SF, fill=(255, 190, 100), anchor="ra")
+    for i, (line, t0, t1) in enumerate(CODE):
+        if t > HOOK and t < max(t0, HOOK + .1): break
+        m = len(line) if t <= HOOK else int(len(line) * np.clip((t - t0) / (t1 - t0), 0, 1)); y, x, done = TOP + 82 + i * 47, 104, 0; d.text((36, y), str(204 + i), font=CF, fill=(96, 86, 100))
+        for tok in re.findall(r"\w+|\s+|[^\w\s]", line):
+            part = tok[:max(0, m - done)]; done += len(tok); c = (255, 128, 112) if tok in KEY | {"True"} else (255, 196, 104) if tok.isdigit() else (150, 205, 255) if line[done:done + 1] == "(" else (222, 226, 238) if tok.isalnum() else (150, 158, 180)
+            d.text((x, y), part, font=CF, fill=c); x += d.textlength(part, font=CF)
+        cur = (x + 3, y)
+    if cur and int(t * 2.4) % 2 == 0: d.rectangle([cur[0], cur[1] + 3, cur[0] + 14, cur[1] + 29], fill=(255, 190, 100))
+    return img
+def raw(f): return frame(f / FPS).tobytes()
+if __name__ == "__main__":
+    if sys.argv[1] == "still": frame(float(sys.argv[3])).save(sys.argv[2])
+    else:
+        room(0, 1)
+        ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+              "-t", str(DUR), "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-movflags", "+faststart", sys.argv[2]], stdin=subprocess.PIPE)
+        with mp.get_context("fork").Pool(4) as pool_:
+            for i, b in enumerate(pool_.imap(raw, range(int(FPS * DUR)), chunksize=2)):
+                ff.stdin.write(b)
+                if i % 150 == 0: print(i, flush=True)
+        ff.stdin.close(); ff.wait()
