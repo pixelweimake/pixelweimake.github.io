@@ -17,17 +17,16 @@ svg{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:
 #panel>*{pointer-events:auto}
 header{display:flex;align-items:center;gap:6px;font-size:15px}
 header a,header button{display:inline-flex;align-items:center;min-height:44px;padding:0 10px;color:var(--dim);text-decoration:none}
-header a:hover,header button:hover{color:var(--ink)}
 h1{font:400 15px var(--code);margin:0 auto 0 0}
 #files{margin:auto 0}
 .name{display:flex;align-items:baseline;gap:14px;font:400 clamp(18px,min(2vw,3.8vh),28px)/1.3 var(--code);color:#7d7c89;text-decoration:none;padding:5px 0;transition:color .15s}
 .name small{font:400 13px var(--text);color:var(--dim)}
-.name:hover{color:var(--ink)}.name[aria-current]{color:#fff}
+.name[aria-current]{color:#fff}
 .more{padding:4px 0 20px}
-.more p{margin:0 0 12px;max-width:27em}.more p a{color:var(--dim);text-underline-offset:.3em}.more p a:hover{color:var(--num)}
+.more p{margin:0 0 12px;max-width:27em}.more p a{color:var(--dim);text-underline-offset:.3em}
 .code{font:400 clamp(12px,1.05vw,14px)/1.85 var(--code)}
 .code button{display:flex;gap:1.4em;width:100%;text-align:start;font:inherit;white-space:pre;border-radius:3px}
-.code button:hover{background:#ffffff12}.code i{font-style:normal;color:#565a70}
+.code i{font-style:normal;color:#565a70}
 .code .later{opacity:.32}.cur::after{content:"";width:.6em;height:1.2em;align-self:center;margin-left:-1.3em;background:var(--num)}
 .f{color:var(--fn)}.n{color:var(--num)}.k{color:var(--kw)}.o{color:#9a99a4}
 
@@ -35,7 +34,7 @@ h1{font:400 15px var(--code);margin:0 auto 0 0}
 #deck{container-type:inline-size;position:absolute;z-index:1;left:var(--x);top:var(--y);width:var(--w)}
 #now{display:none;margin:0;height:34px;font:400 15px/34px var(--code);white-space:pre;overflow:hidden}
 .time{display:flex;align-items:center;gap:10px;height:48px}
-#play{width:36px;height:44px;display:grid;place-items:center;margin-left:-8px}#play:hover{color:var(--num)}
+#play{width:36px;height:44px;display:grid;place-items:center;margin-left:-8px}
 #clock{font:400 13px var(--code);color:var(--dim);width:3.6em;text-align:end}
 .track{position:relative;flex:1;height:44px}
 .track b{position:absolute;top:17px;width:2px;height:10px;background:#565a70;pointer-events:none}
@@ -46,15 +45,15 @@ input::-webkit-slider-thumb{appearance:none;width:12px;height:12px;margin-top:-4
 input::-moz-range-thumb{width:12px;height:12px;border:0;border-radius:50%;background:var(--ink)}
 #acts{display:flex;gap:8px;position:relative}
 .act{flex:1 1 auto;padding:0 10px;display:flex;align-items:center;justify-content:center;gap:8px;height:46px;border-radius:8px;background:#141722;color:var(--ink);font:500 15px var(--text);text-decoration:none;white-space:nowrap;transition:background .15s,color .15s}
-.act:hover,.act[aria-expanded=true]{background:#252a3b}
-.act.main{background:var(--ink);color:#0b0c12}.act.main:hover{background:var(--num)}
+.act[aria-expanded=true]{background:#252a3b}
+.act.main{background:var(--ink);color:#0b0c12}
 .act.off{background:#0c0e16;color:#74738180;color:#747381}
 #sizes{position:absolute;right:0;bottom:54px;width:max-content;padding:6px;border-radius:10px;background:#1c202e;box-shadow:0 8px 28px #000a}
-#sizes button{display:flex;justify-content:space-between;gap:24px;width:100%;padding:10px 12px;border-radius:6px;font-size:15px}#sizes button:hover{background:#30364a}
+#sizes button{display:flex;justify-content:space-between;gap:24px;width:100%;padding:10px 12px;border-radius:6px;font-size:15px}
 #sizes small{font:400 12px/2 var(--code);color:var(--dim)}
 
 .focus #panel,.focus #making{display:none}.focus #top,.focus #stage{height:100vh;height:100svh}.focus #now{display:block}.focus #acts{display:none}
-#leave{display:none;align-items:center;gap:6px;height:44px;font-size:15px}.focus #leave{display:inline-flex}#leave:hover{color:var(--num)}
+#leave{display:none;align-items:center;gap:6px;height:44px;font-size:15px}.focus #leave{display:inline-flex}
 @container(max-width:440px){.act svg{display:none}}
 
 #making{padding:20px var(--g) 72px}
@@ -62,7 +61,6 @@ input::-moz-range-thumb{width:12px;height:12px;border:0;border-radius:50%;backgr
 #steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}
 #steps button{display:block;width:100%;text-align:start}
 #steps img{display:block;width:100%;height:auto;aspect-ratio:9/16;border-radius:6px;transition:filter .15s}
-#steps button:hover img{filter:brightness(1.18)}
 #steps b{display:block;font:400 15px var(--code);color:var(--num);margin:14px 0 6px}
 #steps p{margin:0;font-size:15px;line-height:1.65}
 
@@ -81,3 +79,23 @@ pre div::before{counter-increment:n;content:counter(n);display:inline-block;widt
   #making{padding:8px 0 48px}#making h2{padding:0 16px;margin-bottom:16px}
   #steps{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x proximity;padding:0 16px;scroll-padding:16px}#steps li{flex:0 0 58vw;scroll-snap-align:start}
 }
+
+@media(hover:hover){
+  header a:hover,header button:hover{color:var(--ink)}
+  .name:hover{color:var(--ink)}
+  .more p a:hover{color:var(--num)}
+  .code button:hover{background:#ffffff12}
+  #play:hover{color:var(--num)}
+  .act:hover{background:#252a3b}
+  .act.main:hover{background:var(--num)}
+  #sizes button:hover{background:#30364a}
+  #leave:hover{color:var(--num)}
+  #steps button:hover img{filter:brightness(1.18)}
+}
+
+/* 像 App 一樣操作：長按不會反白或跳出選單，點按沒有灰塊，連點不會放大；滑過的變色只給滑鼠用。原始碼視窗的內容照樣可以選取複製 */
+body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+button:active,a:active{opacity:.65}
+img{-webkit-user-drag:none}
+#code pre{-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}
+dialog header button{white-space:nowrap;flex:none}

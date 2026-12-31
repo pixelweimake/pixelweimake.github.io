@@ -160,8 +160,9 @@ const copied = on => { $('#copy').innerHTML = on ? t('已複製', 'Copied') : t(
 const source = async w => {
   const r = await fetch(`source/${w.source}.txt`); if (!r.ok) return;
   text = await r.text(); copied(false); $('#code-name').textContent = w.source + '.py';
-  $('#code-note').innerHTML = w.id === 'sleigh' ? t('可以下載、執行和學習，禁止商用和重新發布。需要 Python 3、NumPy、Pillow、FFmpeg。', 'Free to download, run and study. No commercial use or republishing. Needs Python 3, NumPy, Pillow and FFmpeg.')
-    : t('可以下載、執行和學習，禁止商用和重新發布。需要 Python 3、NumPy、Pillow、FFmpeg，還有 sleigh.py 的原始碼 make_sleigh_v3.py。', 'Free to download, run and study. No commercial use or republishing. Needs Python 3, NumPy, Pillow, FFmpeg, and make_sleigh_v3.py from sleigh.py.');
+  const kit = /^import kit$/m.test(text), base = !kit && w.id !== 'sleigh', sci = text.includes('from scipy') ? t('、SciPy', ', SciPy') : '';   // 需要哪些東西，看程式本身
+  const more = kit ? t('，還有共用引擎 <a href="source/kit.txt" download="kit.py">kit.py</a>', ', plus the shared engine <a href="source/kit.txt" download="kit.py">kit.py</a>') : base ? t('，還有 sleigh.py 的原始碼 make_sleigh_v3.py', ', plus make_sleigh_v3.py from sleigh.py') : '';
+  $('#code-note').innerHTML = t(`可以下載、執行和學習，禁止商用和重新發布。需要 Python 3、NumPy、Pillow、FFmpeg${sci}${more}。`, `Free to download, run and study. No commercial use or republishing. Needs Python 3, NumPy, Pillow, FFmpeg${sci}${more}.`);
   const pre = sheet.querySelector('pre'); pre.replaceChildren(...text.trimEnd().split('\n').map(l => { const d = document.createElement('div'); d.textContent = l || ' '; return d; }));
   sheet.showModal(); pre.scrollTo(0, 0);
 };
